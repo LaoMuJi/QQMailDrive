@@ -2,13 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,19 +21,205 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 //go:embed web/*
 var embeddedWebFS embed.FS
 
-type WebServer struct {
-	port    int
-	engine  *StorageEngine
-	checker *ConsistencyChecker
+type cachedHealthCheck struct {
+	report         *HealthCheckReport
+	accountEpoch   int64
+	targetFolder   string
+	masterIndexVer int64
+	hasMainScan    bool
+	createdAt      time.Time
 }
 
-var hasPromptedCrash = false
+const healthReportCacheTTL = 60 * time.Second
+
+type WebServer struct {
+	port            int
+	engine          *StorageEngine
+	checker         *ConsistencyChecker
+	srvMu           sync.Mutex
+	httpSrv         *http.Server
+	accountSwitchMu sync.Mutex
+	healthCacheMu   sync.Mutex
+	healthCache     *cachedHealthCheck
+}
+
+// boundedStderrBuffer 限制 FFmpeg stderr 内存占用在 4KB 内，防止长时间播放导致内存无限增长
+type boundedStderrBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func newBoundedStderrBuffer(max int) *boundedStderrBuffer {
+	return &boundedStderrBuffer{max: max}
+}
+
+func (b *boundedStderrBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > b.max {
+		b.buf = b.buf[len(b.buf)-b.max:]
+	}
+	return len(p), nil
+}
+
+func (b *boundedStderrBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+// safeJoinUnderDir 严格将单级文件名安全拼接到 baseDir 下，阻断一切相对/绝对路径穿越及指向目录自身
+func safeJoinUnderDir(baseDir, rawName string) (string, error) {
+	safeName := sanitizeShareFileName(rawName)
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	dest := filepath.Join(absBase, safeName)
+	absDest, err := filepath.Abs(dest)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absBase, absDest)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || strings.ContainsRune(rel, os.PathSeparator) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("检测到非法目标路径穿越: %q", rawName)
+	}
+	return absDest, nil
+}
+
+// applyPreviewSecurityHeaders 为预览接口附加防同源脚本执行安全头（PDF 保留内置 iframe 阅读器支持，其余一律沙盒隔离）
+func applyPreviewSecurityHeaders(w http.ResponseWriter, contentType string) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if strings.HasPrefix(strings.ToLower(contentType), "application/pdf") {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; object-src 'self'; frame-ancestors 'self'")
+		return
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+}
+
+func isAllowedLocalHost(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return false
+	}
+	host := h
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func isAllowedLocalOrigin(originHeader string, port int) bool {
+	u, err := url.Parse(strings.TrimSpace(originHeader))
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	if !isAllowedLocalHost(u.Host) {
+		return false
+	}
+	originPort := u.Port()
+	if originPort == "" {
+		originPort = "80"
+	}
+	if port > 0 && originPort != strconv.Itoa(port) {
+		return false
+	}
+	return true
+}
+
+// stateChangingAPIPaths 必须通过 POST + 同源 Origin + X-QMD-Client 自定义头访问的写操作路由（方案 B：无感防跨站 CSRF）
+var stateChangingAPIPaths = map[string]bool{
+	"/api/status/ack_clean_exit": true,
+	"/api/tasks/pause_all":       true,
+	"/api/tasks/resume_all":      true,
+	"/api/tasks/toggle":          true,
+	"/api/tasks/clear_completed": true,
+	"/api/tasks/cancel":          true,
+	"/api/logs/clear":            true,
+	"/api/upload":                true,
+	"/api/upload_folder_zip":     true,
+	"/api/fs/download_local":     true,
+	"/api/download":              true,
+	"/api/fs/pick_dir":           true,
+	"/api/fs/mkdir":              true,
+	"/api/fs/rename":             true,
+	"/api/fs/move":               true,
+	"/api/fs/copy":               true,
+	"/api/fs/delete":             true,
+	"/api/fs/batch_delete":       true,
+	"/api/health/repair":         true,
+	"/api/folders/create":        true,
+	"/api/folders/rename":        true,
+	"/api/folders/delete":        true,
+	"/api/folders/switch":        true,
+	"/api/share/create":          true,
+	"/api/init/check":            true,
+	"/api/webmail/qr_check":      true,
+	"/api/webmail/set_sid":       true,
+	"/api/imap/reconnect":        true,
+	"/api/accounts/save":         true,
+	"/api/accounts/switch":       true,
+	"/api/accounts/delete":       true,
+	"/api/exit":                  true,
+}
+
+// securityMiddleware 方案 B（无感防跨站 + 防 DNS Rebinding）：
+// 1. 严格校验 Host 仅限本机回环地址，彻底阻断 DNS Rebinding 窃取 API 数据；
+// 2. 拒绝来自外部网站的 Sec-Fetch-Site: cross-site 请求；
+// 3. 所有写操作接口强制 POST + 同源 Origin 校验 + X-QMD-Client 自定义头，彻底阻断跨站简单请求 CSRF；
+// 4. 保留书签直接访问 http://127.0.0.1:18080 的无感体验。
+func (s *WebServer) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedLocalHost(r.Host) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+		if isAPI {
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				http.Error(w, "Forbidden Cross-Site Request", http.StatusForbidden)
+				return
+			}
+			isWriteRoute := stateChangingAPIPaths[r.URL.Path]
+			isMutatingMethod := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+
+			if isWriteRoute && r.Method != http.MethodPost {
+				http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if isWriteRoute || isMutatingMethod {
+				if origin := r.Header.Get("Origin"); origin != "" && !isAllowedLocalOrigin(origin, s.port) {
+					http.Error(w, "Forbidden Origin", http.StatusForbidden)
+					return
+				}
+				if r.Header.Get("X-QMD-Client") != "1" {
+					http.Error(w, "Forbidden Missing Client Header", http.StatusForbidden)
+					return
+				}
+			}
+			// 统一限制非文件上传类 POST 接口请求体大小，防止超大 JSON 载荷触发 OOM
+			if r.Method == http.MethodPost && r.URL.Path != "/api/upload" && r.URL.Path != "/api/upload_folder_zip" {
+				r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
 
 func NewWebServer(port int, engine *StorageEngine) *WebServer {
 	return &WebServer{
@@ -38,7 +229,7 @@ func NewWebServer(port int, engine *StorageEngine) *WebServer {
 	}
 }
 
-func (s *WebServer) Start() error {
+func (s *WebServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	// 静态文件服务 (自适应：优先磁盘 web/ 目录便于热调，无目录时无缝回退至内置嵌入资源，彻底禁用浏览器强缓存)
@@ -75,6 +266,9 @@ func (s *WebServer) Start() error {
 	mux.HandleFunc("/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/logs/clear", s.handleLogsClear)
 	mux.HandleFunc("/api/upload", s.handleUpload)
+	mux.HandleFunc("/api/upload_folder_zip", s.handleUploadFolderZip)
+	mux.HandleFunc("/api/zip/entries", s.handleZipEntries)
+	mux.HandleFunc("/api/zip/preview", s.handleZipPreview)
 	mux.HandleFunc("/api/preview", s.handlePreview)
 	mux.HandleFunc("/api/thumb", s.handleThumbnail)
 	mux.HandleFunc("/api/fs/download_local", s.handleDownloadLocal)
@@ -88,7 +282,6 @@ func (s *WebServer) Start() error {
 	mux.HandleFunc("/api/fs/batch_delete", s.handleBatchDelete)
 	mux.HandleFunc("/api/health/check", s.handleHealthCheck)
 	mux.HandleFunc("/api/health/repair", s.handleHealthRepair)
-	mux.HandleFunc("/api/maintenance/compact", s.handleCompact)
 	mux.HandleFunc("/api/folders", s.handleFolders)
 	mux.HandleFunc("/api/folders/create", s.handleFolderCreate)
 	mux.HandleFunc("/api/folders/rename", s.handleFolderRename)
@@ -102,11 +295,58 @@ func (s *WebServer) Start() error {
 	mux.HandleFunc("/api/webmail/qr_check", s.handleWebmailQRCheck)
 	mux.HandleFunc("/api/webmail/set_sid", s.handleWebmailSetSid)
 	mux.HandleFunc("/api/imap/reconnect", s.handleImapReconnect)
+	mux.HandleFunc("/api/accounts", s.handleAccountsList)
+	mux.HandleFunc("/api/accounts/save", s.handleAccountSave)
+	mux.HandleFunc("/api/accounts/switch", s.handleAccountSwitch)
+	mux.HandleFunc("/api/accounts/delete", s.handleAccountDelete)
 	mux.HandleFunc("/api/exit", s.handleExit)
 
+	return s.securityMiddleware(mux)
+}
+
+func (s *WebServer) newHTTPServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
+func (s *WebServer) Start() error {
 	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
-	fmt.Printf("[QQMailDrive] 本地 Web 控制面板已就绪: http://%s\n", addr)
-	return http.ListenAndServe(addr, mux)
+	srv := s.newHTTPServer(addr)
+	s.srvMu.Lock()
+	s.httpSrv = srv
+	s.srvMu.Unlock()
+	return srv.ListenAndServe()
+}
+
+func (s *WebServer) Serve(ln net.Listener) error {
+	if s.port <= 0 {
+		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+			s.port = tcpAddr.Port
+		}
+	}
+	srv := s.newHTTPServer(ln.Addr().String())
+	s.srvMu.Lock()
+	s.httpSrv = srv
+	s.srvMu.Unlock()
+	err := srv.Serve(ln)
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
+}
+
+func (s *WebServer) Shutdown(ctx context.Context) error {
+	s.srvMu.Lock()
+	srv := s.httpSrv
+	s.srvMu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	return srv.Shutdown(ctx)
 }
 
 func (s *WebServer) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -122,8 +362,9 @@ func (s *WebServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ver := s.engine.masterIndex.Version
 	s.engine.indexLock.RUnlock()
 
-	isConfigured := GlobalConfig.IsConfigured()
-	isConnected := s.engine.imapClient != nil && s.engine.imapClient.connected && s.engine.imapClient.conn != nil
+	cfgSnap := GetConfigSnapshot()
+	isConfigured := cfgSnap.IsConfigured()
+	isConnected := s.engine.imapClient != nil && s.engine.imapClient.IsConnected()
 	isHttpConnected := GlobalWebmailClient != nil && GlobalWebmailClient.IsSessionValid()
 	isHttpChecking := GlobalWebmailClient != nil && GlobalWebmailClient.IsChecking()
 
@@ -137,8 +378,10 @@ func (s *WebServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"imap_connected":     isConnected,
 		"http_connected":     isHttpConnected,
 		"http_checking":      isHttpChecking,
-		"email":              GlobalConfig.Email,
-		"folder":             GlobalConfig.DisplayFolder(),
+		"email":              cfgSnap.Email,
+		"user_nick":          cfgSnap.UserNick,
+		"account_count":      len(cfgSnap.Accounts),
+		"folder":             cfgSnap.DisplayFolder(),
 		"total_files":        fileCount,
 		"total_size":         totalSize,
 		"total_size_fmt":     formatBytes(totalSize),
@@ -150,7 +393,6 @@ func (s *WebServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *WebServer) handleAckCleanExit(w http.ResponseWriter, r *http.Request) {
-	hasPromptedCrash = true
 	SetCleanExitStatus(true)
 	writeJSON(w, map[string]string{"status": "ok"})
 }
@@ -163,12 +405,19 @@ func (s *WebServer) handleExit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]interface{}{"status": "ok", "message": "正在退出..."})
 	go func() {
 		time.Sleep(200 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.Shutdown(ctx)
+		cancel()
+		if GlobalWebmailClient != nil {
+			GlobalWebmailClient.WaitForPendingSaves(4 * time.Second)
+		}
 		if s.engine != nil {
 			_ = s.engine.FlushMasterIndexSync()
 			if s.engine.imapClient != nil {
 				s.engine.imapClient.Close()
 			}
 		}
+		FlushThumbDB()
 		SetCleanExitStatus(true)
 		cleanTempDir()
 		os.Exit(0)
@@ -177,14 +426,13 @@ func (s *WebServer) handleExit(w http.ResponseWriter, r *http.Request) {
 
 func (s *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		configLock.RLock()
-		cfg := GlobalConfig
-		configLock.RUnlock()
+		cfg := GetConfigSnapshot()
 		resp := map[string]interface{}{
 			"email":                      cfg.Email,
 			"user_nick":                  cfg.UserNick,
 			"imap_server":                cfg.IMAPServer,
-			"imap_auth_code":             cfg.IMAPAuthCode,
+			"imap_auth_code":             "", // 严禁向浏览器明文回显 16 位授权码（前端留空即沿用已有授权码）
+			"has_auth_code":              strings.TrimSpace(cfg.IMAPAuthCode) != "",
 			"storage_folder":             ToDisplayFolder(cfg.StorageFolder),
 			"canonical_storage_folder":   cfg.StorageFolder,
 			"display_folder":             cfg.DisplayFolder(),
@@ -192,11 +440,11 @@ func (s *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"chunk_size_mb":              cfg.ChunkSizeMB,
 			"download_dir":               cfg.DownloadDir,
 			"computer_id":                GetComputerID(),
-			"max_concurrency":            cfg.MaxConcurrency,
 			"chunk_download_concurrency": cfg.ChunkDownloadConcurrency,
 			"http_download_concurrency":  cfg.HTTPDownloadConcurrency,
 			"http_upload_concurrency":    cfg.HTTPUploadConcurrency,
 			"request_delay_ms":           cfg.RequestDelayMS,
+			"folder_upload_mode":         cfg.FolderUploadMode,
 			"thumb_local_cache":          cfg.IsThumbLocalCacheEnabled(),
 		}
 		writeJSON(w, resp)
@@ -204,21 +452,41 @@ func (s *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodPost {
-		var newCfg Config
+		oldCfg := GetConfigSnapshot()
+
+		// 解码到 oldCfg 的深拷贝之上，避免前端未传递的字段（ThumbSizePX / SMTPServer / CleanExit）被清零！
+		newCfg := oldCfg
+		newCfg.IMAPAuthCode = "" // 显式区分前端是否提交了新的授权码
+		newCfg.StorageFolder = ""
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := json.NewDecoder(r.Body).Decode(&newCfg); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		// 严禁通过 /api/config 请求体覆写或清空本地多账号池（多账号管理必须走 /api/accounts/* 专用接口）
+		newCfg.Accounts = append([]AccountProfile(nil), oldCfg.Accounts...)
 
-		configLock.RLock()
-		oldCfg := GlobalConfig
-		configLock.RUnlock()
+		// 深拷贝 DownloadDirs，绝不共享 map 引用
+		newCfg.DownloadDirs = make(map[string]string, len(oldCfg.DownloadDirs))
+		for k, v := range oldCfg.DownloadDirs {
+			newCfg.DownloadDirs[k] = v
+		}
 
-		// 继承多电脑独立下载目录列表，避免单台电脑保存设置冲掉其他电脑记录
-		newCfg.DownloadDirs = oldCfg.DownloadDirs
-
-		// 严格保持已有存储空间文件夹不变：若前端未显式传递或传空，且未切换账号，则沿用已有文件夹；切换账号时绝不沿用旧空间！
+		newCfg.Email = NormalizeAccountEmail(newCfg.Email)
 		isEmailChanged := (oldCfg.Email != "" && newCfg.Email != "" && !strings.EqualFold(oldCfg.Email, newCfg.Email))
+
+		// 若前端未重填授权码（空或脱敏占位），优先保留原有授权码或从本地已保存多账号池匹配
+		trimmedCode := strings.TrimSpace(newCfg.IMAPAuthCode)
+		if trimmedCode == "" || strings.Trim(trimmedCode, "*•") == "" {
+			if !isEmailChanged && oldCfg.IMAPAuthCode != "" {
+				newCfg.IMAPAuthCode = oldCfg.IMAPAuthCode
+			} else if savedAcc, ok := GetSavedAccountByEmail(newCfg.Email); ok && savedAcc.IMAPAuthCode != "" {
+				newCfg.IMAPAuthCode = savedAcc.IMAPAuthCode
+			} else {
+				newCfg.IMAPAuthCode = ""
+			}
+		}
+
 		if strings.TrimSpace(newCfg.StorageFolder) == "" {
 			if !isEmailChanged && strings.TrimSpace(oldCfg.StorageFolder) != "" {
 				newCfg.StorageFolder = oldCfg.StorageFolder
@@ -232,47 +500,47 @@ func (s *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			oldCfg.StorageFolder = ToCanonicalFolder(oldCfg.StorageFolder)
 		}
 
-		if newCfg.ChunkSizeBytes <= 0 {
-			if newCfg.ChunkSizeMB > 0 {
-				newCfg.ChunkSizeBytes = int64(newCfg.ChunkSizeMB) * 1024 * 1024
-			} else {
-				newCfg.ChunkSizeBytes = 52428799
+		NormalizeConfig(&newCfg)
+
+		s.accountSwitchMu.Lock()
+		defer s.accountSwitchMu.Unlock()
+
+		// 切号前检查是否存在进行中/已暂停的传输任务，防止中断或恢复后跨号串写
+		if isEmailChanged {
+			if hasActive, activeCnt := s.engine.HasActiveTransferTasks(); hasActive {
+				writeJSON(w, map[string]interface{}{
+					"status":  "error",
+					"message": fmt.Sprintf("当前有 %d 个进行中或已暂停的传输任务，请先完成或取消后再切换账号", activeCnt),
+				})
+				return
 			}
 		}
-		newCfg.ChunkSizeMB = int(newCfg.ChunkSizeBytes / (1024 * 1024))
-		if newCfg.MaxConcurrency <= 0 {
-			newCfg.MaxConcurrency = 1
-		} else if newCfg.MaxConcurrency > 3 {
-			newCfg.MaxConcurrency = 3
-		}
-		if newCfg.ChunkDownloadConcurrency <= 0 {
-			newCfg.ChunkDownloadConcurrency = 3
-		} else if newCfg.ChunkDownloadConcurrency > 5 {
-			newCfg.ChunkDownloadConcurrency = 5
-		}
-		if newCfg.HTTPDownloadConcurrency < 0 {
-			newCfg.HTTPDownloadConcurrency = 3
-		} else if newCfg.HTTPDownloadConcurrency > 5 {
-			newCfg.HTTPDownloadConcurrency = 5
-		}
-		if newCfg.HTTPUploadConcurrency < 0 {
-			newCfg.HTTPUploadConcurrency = 1
-		} else if newCfg.HTTPUploadConcurrency > 3 {
-			newCfg.HTTPUploadConcurrency = 3
-		}
-		if newCfg.RequestDelayMS < 0 {
-			newCfg.RequestDelayMS = 250
-		}
-		if newCfg.IMAPServer == "" {
-			newCfg.IMAPServer = "imap.qq.com:993"
-		}
-		newCfg.UserNick = SanitizeUserNick(newCfg.UserNick)
 
 		credentialsChanged := isEmailChanged ||
 			oldCfg.IMAPAuthCode != newCfg.IMAPAuthCode ||
 			oldCfg.StorageFolder != newCfg.StorageFolder ||
 			oldCfg.IMAPServer != newCfg.IMAPServer ||
-			!s.engine.imapClient.connected
+			!s.engine.imapClient.IsConnected()
+
+		// 核心凭证变化时，先用临时客户端校验新账号/授权码，失败则不覆盖本地有效 config.json 和现存连接！
+		if credentialsChanged {
+			probeCli := NewIMAPClient(newCfg.IMAPServer, newCfg.Email, newCfg.IMAPAuthCode)
+			if probeErr := probeCli.Connect(); probeErr != nil {
+				writeJSON(w, map[string]interface{}{
+					"status":  "error",
+					"message": fmt.Sprintf("连接失败，请核对 QQ 邮箱与 16 位 IMAP 授权码: %v", probeErr),
+				})
+				return
+			}
+			probeCli.Close()
+		}
+
+		// 若旧账号存在待落盘防抖索引同步，必须在修改配置和切换凭据之前先落盘至旧账号，严禁串写到新账号
+		if credentialsChanged && s.engine.imapClient != nil && s.engine.imapClient.IsConnected() {
+			if s.engine.CancelDebounceSync() {
+				_ = s.engine.SyncMasterIndexToCloud()
+			}
+		}
 
 		if err := SaveConfig(newCfg); err != nil {
 			http.Error(w, err.Error(), 500)
@@ -282,115 +550,539 @@ func (s *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			s.engine.ClearMemThumbs()
 		}
 
-		// 若核心凭证未变（仅微调延时、并发数、分片大小等），立即秒级返回，无需重新握手与扫盘
-		s.engine.LogInfo("SYSTEM", fmt.Sprintf("[系统设置] ✔ 配置已保存更新: IMAP下载并发 %d, HTTP下载并发 %d, HTTP上传并发 %d, 防风控延时 %dms, 空间目录 %s", newCfg.ChunkDownloadConcurrency, newCfg.HTTPDownloadConcurrency, newCfg.HTTPUploadConcurrency, newCfg.RequestDelayMS, newCfg.StorageFolder))
+		s.engine.LogInfo("SYSTEM", fmt.Sprintf("配置已保存 (IMAP下载=%d, HTTP下载=%d, HTTP上传=%d, 延时=%dms, 空间=%s)", newCfg.ChunkDownloadConcurrency, newCfg.HTTPDownloadConcurrency, newCfg.HTTPUploadConcurrency, newCfg.RequestDelayMS, newCfg.StorageFolder))
 		if !credentialsChanged {
-			// 同步存入云端「收到的文件」邮件中 (AES-256 加密，多端永久漫游)
-			go func(cfgToSync Config) {
-				if s.engine != nil {
-					_ = s.engine.SaveCloudConfig(cfgToSync)
-				}
-			}(newCfg)
+			cfgSnap := GetConfigSnapshot()
+			if s.engine != nil {
+				s.engine.ScheduleSaveCloudConfig(cfgSnap, cloudConfigSyncDelay)
+			}
 
 			writeJSON(w, map[string]interface{}{
 				"status":        "ok",
 				"connected":     true,
 				"is_first_time": false,
+				"email":         newCfg.Email,
 				"folder":        ToDisplayFolder(newCfg.StorageFolder),
 			})
 			return
 		}
 
-		// 核心登录凭证变更时，彻底关闭旧账号所有连接池（物理掐断旧账号辅助下载长连接与主长连接）
-		if isEmailChanged {
-			GlobalWebmailClient.ClearSession()
-			s.engine.LogInfo("WEBMAIL", "🔄 [账号已切换] 已安全重置内存会话，正在尝试恢复新账号云端 Webmail 授权...")
-		}
-		s.engine.CloseDownloadPool()
-		s.engine.imapClient.Close()
-		s.engine.imapClient.email = newCfg.Email
-		s.engine.imapClient.authCode = newCfg.IMAPAuthCode
-		s.engine.imapClient.server = newCfg.IMAPServer
-		s.engine.UpdateCipherKey(newCfg.Email)
-
-		connErr := s.engine.imapClient.Connect()
-		if connErr != nil {
+		isFirstTime, finalCfg, switchErr := s.reconnectAndLoadAccountLocked(newCfg, isEmailChanged)
+		if switchErr != nil {
 			writeJSON(w, map[string]interface{}{
 				"status":  "error",
-				"message": fmt.Sprintf("连接失败，请核对 QQ 邮箱与 16 位 IMAP 授权码: %v", connErr),
+				"message": switchErr.Error(),
 			})
 			return
 		}
-
-		// 连入成功后：只有在真正切换了新账号邮箱 (isEmailChanged) 时，才从新账号云端拉取漫游配置；同账号时，以用户当前保存的配置为准并立即推送到云端！
-		if isEmailChanged {
-			if cloudCfg, err := s.engine.LoadCloudConfig(); err == nil && cloudCfg != nil {
-				ApplyCloudConfig(cloudCfg)
-				configLock.RLock()
-				newCfg = GlobalConfig
-				configLock.RUnlock()
-				s.engine.LogInfo("SYSTEM", fmt.Sprintf("✔ [云端配置同步] 已成功从新账号拉取并漫游云端设置 (分片: %d 字节, 并发: %d, 防风控延时: %dms)",
-					newCfg.ChunkSizeBytes, newCfg.ChunkDownloadConcurrency, newCfg.RequestDelayMS))
-			} else {
-				go func(c Config) {
-					time.Sleep(500 * time.Millisecond)
-					if s.engine != nil {
-						_ = s.engine.SaveCloudConfig(c)
-					}
-				}(newCfg)
-			}
-		} else {
-			// 同账号：将用户提交的新配置直接同步至云端邮件，绝不回退覆盖！
-			go func(c Config) {
-				time.Sleep(500 * time.Millisecond)
-				if s.engine != nil {
-					_ = s.engine.SaveCloudConfig(c)
-				}
-			}(newCfg)
-		}
-
-		canonicalFolder := ToCanonicalFolder(newCfg.StorageFolder)
-		newCfg.StorageFolder = canonicalFolder
-		if err := s.engine.imapClient.EnsureAndSelectFolder(canonicalFolder); err != nil {
-			writeJSON(w, map[string]interface{}{
-				"status":  "error",
-				"message": fmt.Sprintf("在 QQ 邮箱创建隔离空间文件夹 [%s] 失败: %v", ToDisplayFolder(canonicalFolder), err),
-			})
-			return
-		}
-
-		isFirstTime, initErr := s.engine.InitOrLoadCloudIndex()
-		if initErr != nil {
-			writeJSON(w, map[string]interface{}{
-				"status":  "error",
-				"message": fmt.Sprintf("初始化网盘空间失败: %v", initErr),
-			})
-			return
-		}
-
-		// 自动从当前账号云端「收到的文件」中检索并静默恢复已保存的 sid（实现账号切换免扫码，跨设备永久漫游）
-		go func() {
-			time.Sleep(500 * time.Millisecond)
-			if s.engine != nil && (!GlobalWebmailClient.IsSessionValid() || isEmailChanged) {
-				if cloudSid, err := s.engine.LoadCloudSession(); err == nil && cloudSid != "" {
-					GlobalWebmailClient.RestoreSession(cloudSid)
-				}
-			}
-		}()
 
 		writeJSON(w, map[string]interface{}{
 			"status":        "ok",
 			"connected":     true,
 			"is_first_time": isFirstTime,
-			"folder":        ToDisplayFolder(newCfg.StorageFolder),
+			"email":         finalCfg.Email,
+			"user_nick":     finalCfg.UserNick,
+			"folder":        ToDisplayFolder(finalCfg.StorageFolder),
 		})
+		return
 	}
+
+	http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 }
 
-// handleFiles 返回文件列表并执行稳定排序（文件夹在先，文件按修改时间倒序），防止前端乱跳
+// reconnectAndLoadAccountLocked 统一完成切号清理、重连、同步云端配置与主索引拉取（调用方需持有 accountSwitchMu）
+func (s *WebServer) reconnectAndLoadAccountLocked(newCfg Config, isEmailChanged bool) (bool, Config, error) {
+	var switchEpoch int64
+	if isEmailChanged {
+		switchEpoch = s.engine.ResetForAccountSwitch()
+		if GlobalWebmailClient != nil {
+			GlobalWebmailClient.ClearSessionForAccountSwitch()
+		}
+		s.engine.LogInfo("WEBMAIL", "账号已切换，已清空旧账号缓存并正在恢复云端会话")
+	} else {
+		switchEpoch = s.engine.AccountEpoch()
+	}
+
+	s.engine.CloseDownloadPool()
+	s.engine.imapClient.Close()
+	s.engine.imapClient.UpdateCredentials(newCfg.IMAPServer, newCfg.Email, newCfg.IMAPAuthCode)
+	if s.engine.smtpClient != nil {
+		s.engine.smtpClient.UpdateCredentials(newCfg.SMTPServer, newCfg.Email, newCfg.IMAPAuthCode)
+	}
+	s.engine.UpdateCipherKey(newCfg.Email)
+
+	if connErr := s.engine.imapClient.Connect(); connErr != nil {
+		return false, newCfg, fmt.Errorf("连接失败，请核对 QQ 邮箱与 16 位 IMAP 授权码: %v", connErr)
+	}
+
+	var preloadedSession *PersistedWebmailSession
+	var restoreDone chan struct{}
+	if isEmailChanged {
+		cloudCfg, cloudSess, _ := s.engine.LoadCloudConfigAndSession()
+		preloadedSession = cloudSess
+		if cloudSess != nil && GlobalWebmailClient != nil {
+			GlobalWebmailClient.SetChecking(true)
+			restoreDone = make(chan struct{})
+			go func(sess *PersistedWebmailSession, expectedEpoch int64, done chan struct{}) {
+				defer close(done)
+				if s.engine != nil && s.engine.AccountEpoch() == expectedEpoch {
+					GlobalWebmailClient.RestoreSessionData(sess)
+				} else {
+					GlobalWebmailClient.SetChecking(false)
+				}
+			}(cloudSess, switchEpoch, restoreDone)
+		}
+		if cloudCfg != nil {
+			ApplyCloudConfig(cloudCfg)
+			newCfg = GetConfigSnapshot()
+			s.engine.LogInfo("SYSTEM", fmt.Sprintf("已同步新账号云端配置 (分片=%dB, 下载并发=%d, 延时=%dms)",
+				newCfg.ChunkSizeBytes, newCfg.ChunkDownloadConcurrency, newCfg.RequestDelayMS))
+		} else {
+			cfgSnap := GetConfigSnapshot()
+			if s.engine != nil {
+				s.engine.ScheduleSaveCloudConfig(cfgSnap, 1500*time.Millisecond)
+			}
+		}
+	} else {
+		cfgSnap := GetConfigSnapshot()
+		if s.engine != nil {
+			s.engine.ScheduleSaveCloudConfig(cfgSnap, 1500*time.Millisecond)
+		}
+	}
+
+	canonicalFolder := ToCanonicalFolder(newCfg.StorageFolder)
+	newCfg.StorageFolder = canonicalFolder
+	if err := s.engine.imapClient.EnsureAndSelectFolder(canonicalFolder); err != nil {
+		return false, newCfg, fmt.Errorf("在 QQ 邮箱创建隔离空间文件夹 [%s] 失败: %v", ToDisplayFolder(canonicalFolder), err)
+	}
+
+	isFirstTime, initErr := s.engine.InitOrLoadCloudIndex()
+	if initErr != nil {
+		return false, newCfg, fmt.Errorf("初始化网盘空间失败: %v", initErr)
+	}
+
+	if restoreDone != nil {
+		// 主索引已拉完，最多再轻等 1.5s 让并行探活收尾，确保切号返回瞬间 HTTP 状态已秒切就绪
+		select {
+		case <-restoreDone:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	} else if !isEmailChanged && preloadedSession == nil {
+		go func(expectedEpoch int64) {
+			time.Sleep(500 * time.Millisecond)
+			if s.engine != nil && s.engine.AccountEpoch() == expectedEpoch && GlobalWebmailClient != nil && !GlobalWebmailClient.IsSessionValid() && !GlobalWebmailClient.IsChecking() {
+				cloudSess, err := s.engine.LoadCloudSessionData()
+				if err != nil {
+					s.engine.LogDebug("WEBMAIL", fmt.Sprintf("重连后恢复云端会话跳过: %v", err))
+				} else if cloudSess != nil && cloudSess.Sid != "" && s.engine.AccountEpoch() == expectedEpoch {
+					GlobalWebmailClient.RestoreSessionData(cloudSess)
+				}
+			}
+		}(switchEpoch)
+	}
+
+	return isFirstTime, GetConfigSnapshot(), nil
+}
+
+// pickDefaultStorageFolderFromFolders 从已存在的 QMD 空间中挑选首个常规空间（排除「收到的文件」），若无则默认 QMD_MailDrive
+func pickDefaultStorageFolderFromFolders(qmdFolders []string) string {
+	var candidates []string
+	seen := make(map[string]bool)
+	for _, raw := range qmdFolders {
+		disp := ToDisplayFolder(raw)
+		if disp == "" || seen[disp] {
+			continue
+		}
+		seen[disp] = true
+		candidates = append(candidates, disp)
+	}
+	if len(candidates) == 0 {
+		return "QMD_MailDrive"
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		iRec := candidates[i] == "收到的文件"
+		jRec := candidates[j] == "收到的文件"
+		if iRec != jRec {
+			return !iRec
+		}
+		return strings.ToLower(candidates[i]) < strings.ToLower(candidates[j])
+	})
+	return ToCanonicalFolder(candidates[0])
+}
+
+type accountListItem struct {
+	Email         string `json:"email"`
+	UserNick      string `json:"user_nick"`
+	StorageFolder string `json:"storage_folder"`
+	IMAPServer    string `json:"imap_server"`
+	HasAuthCode   bool   `json:"has_auth_code"`
+	IsCurrent     bool   `json:"is_current"`
+}
+
+func buildSanitizedAccountList(cfg Config) []accountListItem {
+	items := make([]accountListItem, 0, len(cfg.Accounts))
+	curKey := strings.ToLower(strings.TrimSpace(cfg.Email))
+	for _, acc := range cfg.Accounts {
+		items = append(items, accountListItem{
+			Email:         acc.Email,
+			UserNick:      acc.UserNick,
+			StorageFolder: ToDisplayFolder(acc.StorageFolder),
+			IMAPServer:    acc.IMAPServer,
+			HasAuthCode:   strings.TrimSpace(acc.IMAPAuthCode) != "",
+			IsCurrent:     curKey != "" && strings.ToLower(strings.TrimSpace(acc.Email)) == curKey,
+		})
+	}
+	return items
+}
+
+// handleAccountsList 返回本地已保存的多账号列表（严禁回显任何明文授权码）
+func (s *WebServer) handleAccountsList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cfg := GetConfigSnapshot()
+	writeJSON(w, map[string]interface{}{
+		"status":        "ok",
+		"current_email": cfg.Email,
+		"accounts":      buildSanitizedAccountList(cfg),
+	})
+}
+
+// handleAccountSave 新增或更新本地多账号配置（先探活校验连通性，支持可选立即切换）
+func (s *WebServer) handleAccountSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Email        string `json:"email"`
+		IMAPAuthCode string `json:"imap_auth_code"`
+		UserNick     string `json:"user_nick"`
+		IMAPServer   string `json:"imap_server"`
+		SMTPServer   string `json:"smtp_server"`
+		SwitchNow    bool   `json:"switch_now"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": "请求参数解析失败"})
+		return
+	}
+
+	email := NormalizeAccountEmail(req.Email)
+	if email == "" {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": "请输入 QQ 邮箱账号"})
+		return
+	}
+
+	authCode := strings.TrimSpace(req.IMAPAuthCode)
+	existingAcc, hasExisting := GetSavedAccountByEmail(email)
+	if authCode == "" || strings.Trim(authCode, "*•") == "" {
+		if hasExisting && existingAcc.IMAPAuthCode != "" {
+			authCode = existingAcc.IMAPAuthCode
+		} else {
+			writeJSON(w, map[string]interface{}{"status": "error", "message": "请输入 16 位 IMAP 授权码"})
+			return
+		}
+	}
+
+	oldCfg := GetConfigSnapshot()
+	imapServer := strings.TrimSpace(req.IMAPServer)
+	if imapServer == "" {
+		if hasExisting && existingAcc.IMAPServer != "" {
+			imapServer = existingAcc.IMAPServer
+		} else if oldCfg.IMAPServer != "" {
+			imapServer = oldCfg.IMAPServer
+		} else {
+			imapServer = "imap.qq.com:993"
+		}
+	}
+	smtpServer := strings.TrimSpace(req.SMTPServer)
+	if smtpServer == "" {
+		if hasExisting && existingAcc.SMTPServer != "" {
+			smtpServer = existingAcc.SMTPServer
+		} else if oldCfg.SMTPServer != "" {
+			smtpServer = oldCfg.SMTPServer
+		} else {
+			smtpServer = "smtp.qq.com:465"
+		}
+	}
+
+	s.accountSwitchMu.Lock()
+	defer s.accountSwitchMu.Unlock()
+
+	oldCfg = GetConfigSnapshot()
+	isSameActive := oldCfg.Email != "" && strings.EqualFold(oldCfg.Email, email)
+	if req.SwitchNow && !isSameActive {
+		if hasActive, activeCnt := s.engine.HasActiveTransferTasks(); hasActive {
+			writeJSON(w, map[string]interface{}{
+				"status":  "error",
+				"message": fmt.Sprintf("当前有 %d 个进行中或已暂停的传输任务，请先完成或取消后再切换账号", activeCnt),
+			})
+			return
+		}
+	}
+
+	// 校验新账号/新授权码连通性，同时探测已有隔离空间
+	probeCli := NewIMAPClient(imapServer, email, authCode)
+	if probeErr := probeCli.Connect(); probeErr != nil {
+		writeJSON(w, map[string]interface{}{
+			"status":  "error",
+			"message": fmt.Sprintf("验证失败，请核对 QQ 邮箱与 16 位 IMAP 授权码: %v", probeErr),
+		})
+		return
+	}
+	storageFolder := existingAcc.StorageFolder
+	if strings.TrimSpace(storageFolder) == "" {
+		if qmdList, listErr := probeCli.ListQMDFolders(); listErr == nil {
+			storageFolder = pickDefaultStorageFolderFromFolders(qmdList)
+		} else {
+			storageFolder = "QMD_MailDrive"
+		}
+	}
+	probeCli.Close()
+
+	savedAcc, saveErr := UpsertAccountProfile(AccountProfile{
+		Email:         email,
+		IMAPAuthCode:  authCode,
+		IMAPServer:    imapServer,
+		SMTPServer:    smtpServer,
+		UserNick:      req.UserNick,
+		StorageFolder: storageFolder,
+	})
+	if saveErr != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": saveErr.Error()})
+		return
+	}
+
+	// 如果编辑的是当前活动账号且凭据或昵称有变更，同步更新内存凭据/云端配置
+	if isSameActive {
+		authChanged := oldCfg.IMAPAuthCode != savedAcc.IMAPAuthCode || oldCfg.IMAPServer != savedAcc.IMAPServer || !s.engine.imapClient.IsConnected()
+		if authChanged {
+			curCfg := GetConfigSnapshot()
+			if _, _, rErr := s.reconnectAndLoadAccountLocked(curCfg, false); rErr != nil {
+				writeJSON(w, map[string]interface{}{"status": "error", "message": rErr.Error()})
+				return
+			}
+		} else {
+			cfgSnap := GetConfigSnapshot()
+			if s.engine != nil {
+				s.engine.ScheduleSaveCloudConfig(cfgSnap, cloudConfigSyncDelay)
+			}
+		}
+		finalCfg := GetConfigSnapshot()
+		s.engine.LogInfo("SYSTEM", fmt.Sprintf("已更新当前账号信息: %s", finalCfg.Email))
+		writeJSON(w, map[string]interface{}{
+			"status":   "ok",
+			"switched": false,
+			"email":    finalCfg.Email,
+			"folder":   finalCfg.DisplayFolder(),
+			"accounts": buildSanitizedAccountList(finalCfg),
+		})
+		return
+	}
+
+	// 若未要求立即切换，仅保存到账号池即可
+	if !req.SwitchNow {
+		finalCfg := GetConfigSnapshot()
+		s.engine.LogInfo("SYSTEM", fmt.Sprintf("已添加/保存账号: %s", savedAcc.Email))
+		writeJSON(w, map[string]interface{}{
+			"status":   "ok",
+			"switched": false,
+			"email":    savedAcc.Email,
+			"accounts": buildSanitizedAccountList(finalCfg),
+		})
+		return
+	}
+
+	// 保存并立即切换至该账号
+	if s.engine.imapClient != nil && s.engine.imapClient.IsConnected() {
+		if s.engine.CancelDebounceSync() {
+			_ = s.engine.SyncMasterIndexToCloud()
+		}
+	}
+
+	targetCfg := GetConfigSnapshot()
+	targetCfg.Email = savedAcc.Email
+	targetCfg.IMAPAuthCode = savedAcc.IMAPAuthCode
+	targetCfg.IMAPServer = savedAcc.IMAPServer
+	targetCfg.SMTPServer = savedAcc.SMTPServer
+	targetCfg.UserNick = savedAcc.UserNick
+	targetCfg.StorageFolder = savedAcc.StorageFolder
+	if err := SaveConfig(targetCfg); err != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+		return
+	}
+
+	isFirstTime, finalCfg, switchErr := s.reconnectAndLoadAccountLocked(targetCfg, true)
+	if switchErr != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": switchErr.Error()})
+		return
+	}
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已添加并切换至账号: %s (空间=%s)", finalCfg.Email, finalCfg.DisplayFolder()))
+	writeJSON(w, map[string]interface{}{
+		"status":        "ok",
+		"switched":      true,
+		"connected":     true,
+		"is_first_time": isFirstTime,
+		"email":         finalCfg.Email,
+		"user_nick":     finalCfg.UserNick,
+		"folder":        finalCfg.DisplayFolder(),
+		"accounts":      buildSanitizedAccountList(finalCfg),
+	})
+}
+
+// handleAccountSwitch 一键切换至本地多账号池中的指定已保存账号
+func (s *WebServer) handleAccountSwitch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Email string `json:"email"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": "请求参数解析失败"})
+		return
+	}
+
+	targetEmail := NormalizeAccountEmail(req.Email)
+	if targetEmail == "" {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": "目标账号不可为空"})
+		return
+	}
+
+	s.accountSwitchMu.Lock()
+	defer s.accountSwitchMu.Unlock()
+
+	savedAcc, ok := GetSavedAccountByEmail(targetEmail)
+	if !ok || strings.TrimSpace(savedAcc.IMAPAuthCode) == "" {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": "未找到该账号的已保存凭据，请先在设置中添加"})
+		return
+	}
+
+	oldCfg := GetConfigSnapshot()
+	if oldCfg.Email != "" && strings.EqualFold(oldCfg.Email, savedAcc.Email) && s.engine.imapClient != nil && s.engine.imapClient.IsConnected() {
+		writeJSON(w, map[string]interface{}{
+			"status":        "ok",
+			"connected":     true,
+			"is_first_time": false,
+			"email":         oldCfg.Email,
+			"user_nick":     oldCfg.UserNick,
+			"folder":        oldCfg.DisplayFolder(),
+			"accounts":      buildSanitizedAccountList(oldCfg),
+		})
+		return
+	}
+
+	if hasActive, activeCnt := s.engine.HasActiveTransferTasks(); hasActive {
+		writeJSON(w, map[string]interface{}{
+			"status":  "error",
+			"message": fmt.Sprintf("当前有 %d 个进行中或已暂停的传输任务，请先完成或取消后再切换账号", activeCnt),
+		})
+		return
+	}
+
+	// 预检目标账号可用性，失败时绝不破坏当前账号连接与配置
+	probeCli := NewIMAPClient(savedAcc.IMAPServer, savedAcc.Email, savedAcc.IMAPAuthCode)
+	if probeErr := probeCli.Connect(); probeErr != nil {
+		writeJSON(w, map[string]interface{}{
+			"status":  "error",
+			"message": fmt.Sprintf("切换失败，无法连接账号 [%s]: %v", savedAcc.Email, probeErr),
+		})
+		return
+	}
+	targetFolder := strings.TrimSpace(savedAcc.StorageFolder)
+	if targetFolder == "" {
+		if qmdList, listErr := probeCli.ListQMDFolders(); listErr == nil {
+			targetFolder = pickDefaultStorageFolderFromFolders(qmdList)
+		} else {
+			targetFolder = "QMD_MailDrive"
+		}
+	}
+	probeCli.Close()
+
+	// 先落盘旧账号待同步防抖索引
+	if s.engine.imapClient != nil && s.engine.imapClient.IsConnected() {
+		if s.engine.CancelDebounceSync() {
+			_ = s.engine.SyncMasterIndexToCloud()
+		}
+	}
+
+	targetCfg := oldCfg
+	targetCfg.Email = savedAcc.Email
+	targetCfg.IMAPAuthCode = savedAcc.IMAPAuthCode
+	targetCfg.IMAPServer = savedAcc.IMAPServer
+	targetCfg.SMTPServer = savedAcc.SMTPServer
+	targetCfg.UserNick = savedAcc.UserNick
+	targetCfg.StorageFolder = targetFolder
+	if err := SaveConfig(targetCfg); err != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+		return
+	}
+
+	isFirstTime, finalCfg, switchErr := s.reconnectAndLoadAccountLocked(targetCfg, true)
+	if switchErr != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": switchErr.Error()})
+		return
+	}
+
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("一键切换账号完成: %s (空间=%s)", finalCfg.Email, finalCfg.DisplayFolder()))
+	writeJSON(w, map[string]interface{}{
+		"status":        "ok",
+		"connected":     true,
+		"is_first_time": isFirstTime,
+		"email":         finalCfg.Email,
+		"user_nick":     finalCfg.UserNick,
+		"folder":        finalCfg.DisplayFolder(),
+		"accounts":      buildSanitizedAccountList(finalCfg),
+	})
+}
+
+// handleAccountDelete 从本地多账号池中删除指定非当前账号
+func (s *WebServer) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Email string `json:"email"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": "请求参数解析失败"})
+		return
+	}
+
+	s.accountSwitchMu.Lock()
+	defer s.accountSwitchMu.Unlock()
+
+	removed, err := RemoveAccountProfile(req.Email)
+	if err != nil {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+		return
+	}
+	if !removed {
+		writeJSON(w, map[string]interface{}{"status": "error", "message": "未找到对应账号记录"})
+		return
+	}
+
+	cfg := GetConfigSnapshot()
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已移除本地保存账号: %s", NormalizeAccountEmail(req.Email)))
+	writeJSON(w, map[string]interface{}{
+		"status":   "ok",
+		"accounts": buildSanitizedAccountList(cfg),
+	})
+}
+
+// handleFiles 返回文件列表并执行稳定排序（文件夹在先，文件按修改时间倒序），彻底剔除密钥与缩略图 Base64
 func (s *WebServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 	s.engine.indexLock.RLock()
-	var list []FileNode
+	list := make([]FileNode, 0, len(s.engine.masterIndex.Files))
 	for _, f := range s.engine.masterIndex.Files {
 		list = append(list, f)
 	}
@@ -416,18 +1108,22 @@ func (s *WebServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 			list[i].Size = dirSizes[list[i].VirtualPath]
 			list[i].DirectCount = dirCounts[list[i].VirtualPath]
 		}
-	}
-
-	// 瘦身优化：/api/files 彻底移出几十兆的 Base64 字符串，改由 /api/thumb 视口懒加载
-	for i := range list {
-		if !list[i].IsDir && (list[i].IsMedia || isMediaExt(list[i].Name)) {
+		// 彻底移除前端绝不需要的加密密钥与巨型 Base64 缩略图字符串
+		list[i].CipherKeyBase64 = ""
+		list[i].ThumbBase64 = ""
+		list[i].Chunks = nil
+		if list[i].IsZipFolder {
+			list[i].IsMedia = false
+		} else if !list[i].IsDir && (list[i].IsMedia || isMediaExt(list[i].Name)) {
 			list[i].IsMedia = true
 		}
 	}
 
 	sort.Slice(list, func(i, j int) bool {
-		if list[i].IsDir != list[j].IsDir {
-			return list[i].IsDir // 文件夹排在前面
+		iFolder := list[i].IsDir || list[i].IsZipFolder
+		jFolder := list[j].IsDir || list[j].IsZipFolder
+		if iFolder != jFolder {
+			return iFolder // 文件夹与 ZIP 文件夹统一排在普通文件前面
 		}
 		return list[i].ModTime.After(list[j].ModTime) // 默认新修改的文件排在上面
 	})
@@ -435,15 +1131,24 @@ func (s *WebServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, list)
 }
 
-// handleTasks 按照创建时间严格正序排序输出，彻底杜绝任务间随机横跳与日志抽搐
+// handleTasks 在锁内深拷贝任务快照后释放锁再写 HTTP JSON，杜绝持锁写网络与并发切片读写竞态
 func (s *WebServer) handleTasks(w http.ResponseWriter, r *http.Request) {
 	s.engine.tasksLock.RLock()
-	defer s.engine.tasksLock.RUnlock()
-
-	var list []*TransferTask
+	list := make([]TransferTask, 0, len(s.engine.tasks))
 	for _, t := range s.engine.tasks {
-		list = append(list, t)
+		if t == nil {
+			continue
+		}
+		cp := *t
+		cp.CompletedChunks = append([]int(nil), t.CompletedChunks...)
+		cp.ActiveChunks = append([]int(nil), t.ActiveChunks...)
+		cp.RetryingChunks = append([]int(nil), t.RetryingChunks...)
+		cp.WritingChunks = append([]int(nil), t.WritingChunks...)
+		cp.FailedChunks = append([]int(nil), t.FailedChunks...)
+		cp.Logs = append([]string(nil), t.Logs...)
+		list = append(list, cp)
 	}
+	s.engine.tasksLock.RUnlock()
 
 	sort.Slice(list, func(i, j int) bool {
 		return list[i].CreatedAt.Before(list[j].CreatedAt)
@@ -458,134 +1163,707 @@ func (s *WebServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !GlobalConfig.IsConfigured() {
-		s.engine.LogError("UPLOAD", "❌ 上传请求拒绝: 尚未配置 QQ 邮箱账号或授权码")
+	cfg := GetConfigSnapshot()
+	if !cfg.IsConfigured() {
+		s.engine.LogError("UPLOAD", "上传被拒：未配置邮箱或授权码")
 		http.Error(w, "请先在设置中填写授权码连入 QQ 邮箱", 400)
 		return
 	}
 
-	// 自动自愈保障：若主连接当前处于未就绪状态，立即尝试自动恢复重连并接入工作目录，彻底消除假死拦截
-	if s.engine.imapClient == nil || !s.engine.imapClient.connected || s.engine.imapClient.conn == nil {
-		s.engine.LogInfo("IMAP", "🔄 [连接池自愈] 检测到上传主链路当前未就绪，正在后台自动唤醒重连...")
+	// 自动自愈保障：若主连接当前处于未就绪状态，立即尝试自动恢复重连并接入工作目录
+	if s.engine.imapClient == nil || !s.engine.imapClient.IsConnected() {
+		s.engine.LogDebug("IMAP", "上传主连接未就绪，正在重连")
 		if cErr := s.engine.imapClient.Connect(); cErr != nil {
-			s.engine.LogError("UPLOAD", fmt.Sprintf("❌ 上传启动失败，主连接唤醒失败: %v", cErr))
+			s.engine.LogError("UPLOAD", fmt.Sprintf("上传主连接重连失败: %v", cErr))
 			http.Error(w, fmt.Sprintf("IMAP 链接恢复受阻，请检查授权码或网络: %v", cErr), 500)
 			return
 		}
-		_ = s.engine.imapClient.EnsureAndSelectFolder(GlobalConfig.StorageFolder)
-		s.engine.LogInfo("IMAP", fmt.Sprintf("✔ [连接池自愈] 上传主长连接已成功恢复接入: %s", GlobalConfig.StorageFolder))
+		_ = s.engine.imapClient.EnsureAndSelectFolder(cfg.StorageFolder)
+		s.engine.LogDebug("IMAP", fmt.Sprintf("上传主连接已恢复: %s", cfg.StorageFolder))
 	}
 
-	localPath := r.FormValue("local_path")
-	vPath := r.FormValue("virtual_path")
-	thumbBase64 := r.FormValue("thumb_base64")
-
-	// 方案 A：路径穿透直传（零磁盘临时副本，直接读取源文件）
-	if localPath != "" {
-		stat, err := os.Stat(localPath)
-		if err != nil {
-			http.Error(w, "本地原文件未找到: "+err.Error(), 400)
-			return
-		}
-		if vPath == "" {
-			vPath = "/" + stat.Name()
-		}
-		taskID := r.FormValue("task_id")
-		if taskID == "" {
-			taskID = fmt.Sprintf("task_%d", time.Now().UnixNano())
-		}
-		chunkSize := GlobalConfig.ChunkSizeBytes
-		if chunkSize <= 0 {
-			chunkSize = 52428799
-		}
-		rawChunkSize := RawChunkSizeFromTarget(chunkSize)
-		totalChunks := int((stat.Size() + rawChunkSize - 1) / rawChunkSize)
-		if totalChunks <= 0 {
-			totalChunks = 1
-		}
-		task := &TransferTask{
-			TaskID:      taskID,
-			VirtualPath: vPath,
-			FileName:    stat.Name(),
-			TotalSize:   stat.Size(),
-			Type:        "upload",
-			Status:      "running",
-			Stage:       StageScanning,
-			TotalChunks: totalChunks,
-			CreatedAt:   time.Now(),
-		}
-		s.engine.tasksLock.Lock()
-		s.engine.tasks[taskID] = task
-		s.engine.tasksLock.Unlock()
-
-		go func() {
-			_ = s.engine.UploadLargeFile(task, localPath, vPath, thumbBase64)
-		}()
-		writeJSON(w, map[string]string{"task_id": taskID, "status": "queued"})
+	// 严格禁止无授权任意本机路径 local_path 直读，改用真正零磁盘临时文件的 MultipartReader 流式管道直传
+	mr, err := r.MultipartReader()
+	if err != nil {
+		s.engine.LogError("UPLOAD", fmt.Sprintf("上传表单解析失败: %v", err))
+		http.Error(w, "请使用 multipart/form-data 上传文件", 400)
 		return
 	}
 
-	// 方案 B：网页表单纯内存管道直传 (零磁盘临时文件，彻底剔除 temp/ 目录，不产生任何临时前缀)
-	file, header, err := r.FormFile("file")
-	if vPath == "" && header != nil {
-		vPath = "/" + header.Filename
+	vPath := r.URL.Query().Get("virtual_path")
+	taskID := r.URL.Query().Get("task_id")
+	var thumbBase64 string
+	var declaredSize int64
+	if szStr := r.URL.Query().Get("file_size"); szStr != "" {
+		declaredSize, _ = strconv.ParseInt(szStr, 10, 64)
 	}
 
-	if err == nil && header != nil {
-		defer file.Close()
-		taskID := r.FormValue("task_id")
-		if taskID == "" {
-			taskID = fmt.Sprintf("task_%d", time.Now().UnixNano())
+	for {
+		part, pErr := mr.NextPart()
+		if pErr == io.EOF {
+			break
 		}
-		chunkSize := GlobalConfig.ChunkSizeBytes
-		if chunkSize <= 0 {
-			chunkSize = 52428799
+		if pErr != nil {
+			s.engine.LogError("UPLOAD", fmt.Sprintf("读取上传流失败: %v", pErr))
+			http.Error(w, "读取上传流失败", 400)
+			return
 		}
-		rawChunkSize := RawChunkSizeFromTarget(chunkSize)
-		totalChunks := int((header.Size + rawChunkSize - 1) / rawChunkSize)
-		if totalChunks <= 0 {
-			totalChunks = 1
-		}
-		task := &TransferTask{
-			TaskID:      taskID,
-			VirtualPath: vPath,
-			FileName:    header.Filename,
-			TotalSize:   header.Size,
-			Type:        "upload",
-			Status:      "running",
-			Stage:       StageScanning,
-			TotalChunks: totalChunks,
-			CreatedAt:   time.Now(),
-		}
+		fieldName := part.FormName()
+		switch fieldName {
+		case "local_path":
+			_ = part.Close()
+			http.Error(w, "出于安全策略已禁用任意本地路径直传", http.StatusForbidden)
+			return
+		case "virtual_path":
+			b, _ := io.ReadAll(io.LimitReader(part, 8192))
+			_ = part.Close()
+			if sVal := strings.TrimSpace(string(b)); sVal != "" {
+				vPath = sVal
+			}
+		case "task_id":
+			b, _ := io.ReadAll(io.LimitReader(part, 256))
+			_ = part.Close()
+			if sVal := strings.TrimSpace(string(b)); sVal != "" {
+				taskID = sVal
+			}
+		case "thumb_base64":
+			b, _ := io.ReadAll(io.LimitReader(part, 2*1024*1024))
+			_ = part.Close()
+			thumbBase64 = string(b)
+		case "file_size":
+			b, _ := io.ReadAll(io.LimitReader(part, 64))
+			_ = part.Close()
+			if n, nErr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); nErr == nil && n >= 0 {
+				declaredSize = n
+			}
+		case "file":
+			fileName := sanitizeShareFileName(part.FileName())
+			if vPath == "" {
+				vPath = "/" + fileName
+			}
+			if taskID == "" {
+				taskID = fmt.Sprintf("task_%d", time.Now().UnixNano())
+			}
+			fileSize := declaredSize
+			if fileSize <= 0 && r.ContentLength > 0 {
+				// 兼容未显式传 file_size 的客户端（若表单其他字段较小，作为初始估算，<=64MB 会在 UploadStream 精确修正）
+				fileSize = r.ContentLength
+			}
+			chunkSize := cfg.ChunkSizeBytes
+			if chunkSize <= 0 {
+				chunkSize = 52428799
+			}
+			rawChunkSize := RawChunkSizeFromTarget(chunkSize)
+			totalChunks := int((fileSize + rawChunkSize - 1) / rawChunkSize)
+			if totalChunks <= 0 {
+				totalChunks = 1
+			}
+			task := &TransferTask{
+				TaskID:      taskID,
+				VirtualPath: vPath,
+				FileName:    fileName,
+				TotalSize:   fileSize,
+				Type:        "upload",
+				Status:      "running",
+				Stage:       StageScanning,
+				TotalChunks: totalChunks,
+				CreatedAt:   time.Now(),
+			}
 
-		s.engine.tasksLock.Lock()
-		s.engine.tasks[taskID] = task
-		s.engine.tasksLock.Unlock()
+			s.engine.tasksLock.Lock()
+			s.engine.tasks[taskID] = task
+			s.engine.tasksLock.Unlock()
 
-		// 直接纯内存管道切片直传，零磁盘临时文件写入，杜绝硬盘磨损与文件名污染
-		s.engine.LogInfo("UPLOAD", fmt.Sprintf("🚀 [上传启动] 开始接收并切片直写数据流: %s (大小: %s, 路径: %s)", header.Filename, formatBytes(header.Size), vPath))
-		if err := s.engine.UploadStream(task, file, header.Filename, header.Size, vPath, thumbBase64); err != nil {
-			if task.Status == "cancelled" {
+			s.engine.LogInfo("UPLOAD", fmt.Sprintf("开始上传: %s (%s -> %s)", fileName, formatBytes(fileSize), vPath))
+			upErr := s.engine.UploadStream(task, part, fileName, fileSize, vPath, thumbBase64)
+			_ = part.Close()
+			if upErr != nil {
+				s.engine.tasksLock.RLock()
+				curSt := task.Status
+				s.engine.tasksLock.RUnlock()
+				if curSt == "cancelled" {
+					writeJSON(w, map[string]string{"task_id": taskID, "status": "cancelled", "stage_detail": "上传已由用户主动取消"})
+					return
+				}
+				s.engine.LogError("UPLOAD", fmt.Sprintf("上传失败 [%s]: %v", fileName, upErr))
+				http.Error(w, "上传失败: "+upErr.Error(), 500)
+				return
+			}
+
+			s.engine.tasksLock.RLock()
+			curSt := task.Status
+			curDetail := task.StageDetail
+			s.engine.tasksLock.RUnlock()
+			if curSt == "cancelled" {
 				writeJSON(w, map[string]string{"task_id": taskID, "status": "cancelled", "stage_detail": "上传已由用户主动取消"})
 				return
 			}
-			s.engine.LogError("UPLOAD", fmt.Sprintf("❌ [上传失败] 文件上传失败 [%s]: %v", header.Filename, err))
-			http.Error(w, "上传失败: "+err.Error(), 500)
-			return
-		}
 
-		if task.Status == "cancelled" {
-			writeJSON(w, map[string]string{"task_id": taskID, "status": "cancelled", "stage_detail": "上传已由用户主动取消"})
+			s.engine.LogInfo("UPLOAD", fmt.Sprintf("上传完成: %s", fileName))
+			writeJSON(w, map[string]string{"task_id": taskID, "status": "completed", "stage_detail": curDetail})
 			return
+		default:
+			_ = part.Close()
 		}
+	}
 
-		s.engine.LogInfo("UPLOAD", fmt.Sprintf("✔ [上传入库] 文件已成功入库并同步主索引: %s", header.Filename))
-		writeJSON(w, map[string]string{"task_id": taskID, "status": "completed", "stage_detail": task.StageDetail})
+	http.Error(w, "未收到有效文件数据", 400)
+}
+
+// handleUploadFolderZip 接收文件夹流式上传，自适应打包为标准 ZIP（媒体 Store + 文本 Deflate），再复用加密切片通道上传入库
+func (s *WebServer) handleUploadFolderZip(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", 405)
 		return
 	}
 
-	s.engine.LogError("UPLOAD", fmt.Sprintf("❌ 上传表单解析失败: %v", err))
-	http.Error(w, "未收到有效文件数据", 400)
+	cfg := GetConfigSnapshot()
+	if !cfg.IsConfigured() {
+		s.engine.LogError("UPLOAD", "ZIP 上传被拒：未配置邮箱或授权码")
+		http.Error(w, "请先在设置中填写授权码连入 QQ 邮箱", 400)
+		return
+	}
+
+	if s.engine.imapClient == nil || !s.engine.imapClient.IsConnected() {
+		s.engine.LogDebug("IMAP", "上传主连接未就绪，正在重连")
+		if cErr := s.engine.imapClient.Connect(); cErr != nil {
+			s.engine.LogError("UPLOAD", fmt.Sprintf("ZIP 上传主连接重连失败: %v", cErr))
+			http.Error(w, fmt.Sprintf("IMAP 链接恢复受阻，请检查授权码或网络: %v", cErr), 500)
+			return
+		}
+		_ = s.engine.imapClient.EnsureAndSelectFolder(cfg.StorageFolder)
+	}
+
+	mr, err := r.MultipartReader()
+	if err != nil {
+		s.engine.LogError("UPLOAD", fmt.Sprintf("ZIP 上传表单解析失败: %v", err))
+		http.Error(w, "请使用 multipart/form-data 上传文件夹", 400)
+		return
+	}
+
+	parentPath := strings.TrimSpace(r.URL.Query().Get("parent_path"))
+	if parentPath == "" {
+		parentPath = "/"
+	}
+	folderName := strings.TrimSpace(r.URL.Query().Get("folder_name"))
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	var declaredRawSize int64
+	if szStr := r.URL.Query().Get("total_raw_size"); szStr != "" {
+		declaredRawSize, _ = strconv.ParseInt(szStr, 10, 64)
+	}
+	var emptyDirs []string
+
+	// 预读元数据字段，直到遇到第一个 rel_path / file_mtime / file 或 EOF
+	var firstPendingRel string
+	var firstPendingMTime time.Time
+	var firstFilePart io.ReadCloser
+	var firstFileName string
+
+	for {
+		part, pErr := mr.NextPart()
+		if pErr == io.EOF {
+			break
+		}
+		if pErr != nil {
+			http.Error(w, "读取文件夹上传流失败: "+pErr.Error(), 400)
+			return
+		}
+		fn := part.FormName()
+		switch fn {
+		case "parent_path":
+			b, _ := io.ReadAll(io.LimitReader(part, 8192))
+			_ = part.Close()
+			if v := strings.TrimSpace(string(b)); v != "" {
+				parentPath = v
+			}
+		case "folder_name":
+			b, _ := io.ReadAll(io.LimitReader(part, 1024))
+			_ = part.Close()
+			if v := strings.TrimSpace(string(b)); v != "" {
+				folderName = v
+			}
+		case "task_id":
+			b, _ := io.ReadAll(io.LimitReader(part, 256))
+			_ = part.Close()
+			if v := strings.TrimSpace(string(b)); v != "" {
+				taskID = v
+			}
+		case "total_raw_size":
+			b, _ := io.ReadAll(io.LimitReader(part, 64))
+			_ = part.Close()
+			if n, nErr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); nErr == nil && n >= 0 {
+				declaredRawSize = n
+			}
+		case "empty_dirs":
+			b, _ := io.ReadAll(io.LimitReader(part, 4*1024*1024))
+			_ = part.Close()
+			var dirs []string
+			if json.Unmarshal(b, &dirs) == nil {
+				emptyDirs = append(emptyDirs, dirs...)
+			}
+		case "rel_path":
+			b, _ := io.ReadAll(io.LimitReader(part, 8192))
+			_ = part.Close()
+			firstPendingRel = strings.TrimSpace(string(b))
+			goto startPack
+		case "file_mtime":
+			b, _ := io.ReadAll(io.LimitReader(part, 64))
+			_ = part.Close()
+			if ms, mErr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); mErr == nil && ms > 0 {
+				firstPendingMTime = time.UnixMilli(ms)
+			}
+			goto startPack
+		case "file":
+			firstFilePart = part
+			firstFileName = part.FileName()
+			goto startPack
+		default:
+			_ = part.Close()
+		}
+	}
+
+startPack:
+	folderName = sanitizeShareFileName(folderName)
+	if folderName == "" || folderName == "unnamed_file" {
+		if firstFilePart != nil {
+			_ = firstFilePart.Close()
+		}
+		http.Error(w, "缺少有效的文件夹名称", 400)
+		return
+	}
+	parentPath = strings.ReplaceAll(parentPath, "\\", "/")
+	if parentPath != "/" {
+		parentPath = "/" + strings.Trim(parentPath, "/")
+	}
+	var targetVPath string
+	if parentPath == "/" {
+		targetVPath = "/" + folderName
+	} else {
+		targetVPath = parentPath + "/" + folderName
+	}
+	if taskID == "" {
+		taskID = fmt.Sprintf("task_zip_%d", time.Now().UnixNano())
+	}
+
+	chunkSize := cfg.ChunkSizeBytes
+	if chunkSize <= 0 {
+		chunkSize = 52428799
+	}
+	rawChunkSize := RawChunkSizeFromTarget(chunkSize)
+	estChunks := int((declaredRawSize + rawChunkSize - 1) / rawChunkSize)
+	if estChunks <= 0 {
+		estChunks = 1
+	}
+
+	task := &TransferTask{
+		TaskID:      taskID,
+		VirtualPath: targetVPath,
+		FileName:    folderName + " (ZIP)",
+		TotalSize:   declaredRawSize,
+		Type:        "upload",
+		Status:      "running",
+		Stage:       StageCompress,
+		StageDetail: "正在本地自适应打包为 ZIP 归档...",
+		TotalChunks: estChunks,
+		CreatedAt:   time.Now(),
+	}
+	s.engine.tasksLock.Lock()
+	s.engine.tasks[taskID] = task
+	s.engine.tasksLock.Unlock()
+
+	packCtx, packCancel := context.WithCancel(r.Context())
+	s.engine.RegisterCancelToken(taskID, packCancel)
+
+	_ = os.MkdirAll("temp", 0755)
+	tempZipPath := filepath.Join("temp", fmt.Sprintf("folder_pack_%s_%d.zip", sanitizeShareFileName(taskID), time.Now().UnixNano()))
+	defer func() {
+		packCancel()
+		_ = os.Remove(tempZipPath)
+	}()
+
+	select {
+	case zipPackSem <- struct{}{}:
+	default:
+		s.engine.tasksLock.Lock()
+		task.StageDetail = "排队等待打包槽位..."
+		task.SpeedMBs = 0
+		s.engine.tasksLock.Unlock()
+		select {
+		case zipPackSem <- struct{}{}:
+		case <-packCtx.Done():
+			if firstFilePart != nil {
+				_ = firstFilePart.Close()
+			}
+			s.engine.RemoveCancelToken(taskID)
+			s.engine.tasksLock.Lock()
+			if task.Status != "cancelled" {
+				task.Status = "cancelled"
+			}
+			s.engine.tasksLock.Unlock()
+			writeJSON(w, map[string]string{"task_id": taskID, "status": "cancelled", "stage_detail": "ZIP 打包已取消"})
+			return
+		}
+		s.engine.tasksLock.Lock()
+		task.StageDetail = "正在本地自适应打包为 ZIP 归档..."
+		s.engine.tasksLock.Unlock()
+	}
+	packSemReleased := false
+	releasePackSem := func() {
+		if !packSemReleased {
+			packSemReleased = true
+			<-zipPackSem
+		}
+	}
+	defer releasePackSem()
+
+	s.engine.LogInfo("UPLOAD", fmt.Sprintf("开始打包 ZIP: %s (%s -> %s)", folderName, formatBytes(declaredRawSize), targetVPath))
+
+	var prevPart io.ReadCloser
+	pendingRel := firstPendingRel
+	pendingMTime := firstPendingMTime
+	consumedFirstFile := false
+
+	nextFile := func() (*ZipPackInputFile, error) {
+		if prevPart != nil {
+			_ = prevPart.Close()
+			prevPart = nil
+		}
+		if firstFilePart != nil && !consumedFirstFile {
+			consumedFirstFile = true
+			prevPart = firstFilePart
+			rel := pendingRel
+			if rel == "" {
+				rel = firstFileName
+			}
+			mt := pendingMTime
+			pendingRel = ""
+			pendingMTime = time.Time{}
+			return &ZipPackInputFile{RelPath: rel, ModTime: mt, Reader: firstFilePart}, nil
+		}
+
+		for {
+			part, pErr := mr.NextPart()
+			if pErr == io.EOF {
+				return nil, io.EOF
+			}
+			if pErr != nil {
+				return nil, pErr
+			}
+			switch part.FormName() {
+			case "rel_path":
+				b, _ := io.ReadAll(io.LimitReader(part, 8192))
+				_ = part.Close()
+				pendingRel = strings.TrimSpace(string(b))
+			case "file_mtime":
+				b, _ := io.ReadAll(io.LimitReader(part, 64))
+				_ = part.Close()
+				if ms, mErr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); mErr == nil && ms > 0 {
+					pendingMTime = time.UnixMilli(ms)
+				}
+			case "empty_dirs":
+				_ = part.Close()
+			case "file":
+				prevPart = part
+				rel := pendingRel
+				if rel == "" {
+					rel = part.FileName()
+				}
+				mt := pendingMTime
+				pendingRel = ""
+				pendingMTime = time.Time{}
+				return &ZipPackInputFile{RelPath: rel, ModTime: mt, Reader: part}, nil
+			default:
+				_ = part.Close()
+			}
+		}
+	}
+
+	packStart := time.Now()
+	zipSize, fileCount, entries, packErr := CreateZipArchiveFromStream(packCtx, tempZipPath, emptyDirs, nextFile, func(written int64) {
+		s.engine.tasksLock.Lock()
+		if declaredRawSize > 0 {
+			pct := float64(written) / float64(declaredRawSize) * 100.0
+			if pct > 99.0 {
+				pct = 99.0
+			}
+			task.ProgressPct = pct
+			task.Transferred = written
+		}
+		dur := time.Since(packStart).Seconds()
+		if dur > 0 {
+			task.SpeedMBs = (float64(written) / (1024 * 1024)) / dur
+		}
+		task.Stage = StageCompress
+		task.StageDetail = fmt.Sprintf("正在自适应打包 ZIP (%s)...", formatBytes(written))
+		s.engine.tasksLock.Unlock()
+	})
+	if prevPart != nil {
+		_ = prevPart.Close()
+	}
+	releasePackSem()
+
+	if packErr != nil {
+		s.engine.RemoveCancelToken(taskID)
+		s.engine.tasksLock.Lock()
+		curSt := task.Status
+		if curSt != "cancelled" {
+			task.Status = "failed"
+			task.Stage = StageFailed
+			task.SpeedMBs = 0
+			task.ActiveChunks = nil
+			task.WritingChunks = nil
+			task.RetryingChunks = nil
+			task.FailedChunks = []int{1}
+			task.Error = packErr.Error()
+		}
+		s.engine.tasksLock.Unlock()
+		if curSt == "cancelled" || packCtx.Err() != nil {
+			writeJSON(w, map[string]string{"task_id": taskID, "status": "cancelled", "stage_detail": "ZIP 打包已取消"})
+			return
+		}
+		s.engine.LogError("UPLOAD", fmt.Sprintf("打包 ZIP 失败 [%s]: %v", folderName, packErr))
+		http.Error(w, "文件夹打包失败: "+packErr.Error(), 500)
+		return
+	}
+
+	s.engine.LogInfo("UPLOAD", fmt.Sprintf("ZIP 打包完成: %s (%s, %d 个文件)", folderName, formatBytes(zipSize), fileCount))
+
+	zipFile, err := os.Open(tempZipPath)
+	if err != nil {
+		s.engine.RemoveCancelToken(taskID)
+		s.engine.tasksLock.Lock()
+		task.Status = "failed"
+		task.Stage = StageFailed
+		task.SpeedMBs = 0
+		task.ActiveChunks = nil
+		task.FailedChunks = []int{1}
+		task.Error = "打开临时 ZIP 失败: " + err.Error()
+		s.engine.tasksLock.Unlock()
+		http.Error(w, "打开临时 ZIP 失败: "+err.Error(), 500)
+		return
+	}
+	defer zipFile.Close()
+
+	// 重置进度交由 UploadStream 真实驱动切片上传
+	realChunks := int((zipSize + rawChunkSize - 1) / rawChunkSize)
+	if realChunks <= 0 {
+		realChunks = 1
+	}
+	s.engine.tasksLock.Lock()
+	task.TotalSize = zipSize
+	task.Transferred = 0
+	task.ProgressPct = 0
+	task.TotalChunks = realChunks
+	task.Stage = StageScanning
+	task.StageDetail = "ZIP 打包完毕，正在计算校验特征并准备上传..."
+	s.engine.tasksLock.Unlock()
+
+	upErr := s.engine.UploadStreamWithOptions(task, zipFile, folderName, zipSize, targetVPath, "", UploadStreamOptions{
+		IsZipFolder:        true,
+		DirectCount:        fileCount,
+		PrebuiltZipEntries: entries,
+	})
+	if upErr != nil {
+		s.engine.tasksLock.RLock()
+		curSt := task.Status
+		s.engine.tasksLock.RUnlock()
+		if curSt == "cancelled" {
+			writeJSON(w, map[string]string{"task_id": taskID, "status": "cancelled", "stage_detail": "上传已由用户主动取消"})
+			return
+		}
+		s.engine.LogError("UPLOAD", fmt.Sprintf("ZIP 上传失败 [%s]: %v", folderName, upErr))
+		http.Error(w, "上传失败: "+upErr.Error(), 500)
+		return
+	}
+
+	s.engine.tasksLock.RLock()
+	curSt := task.Status
+	curDetail := task.StageDetail
+	s.engine.tasksLock.RUnlock()
+	if curSt == "cancelled" {
+		writeJSON(w, map[string]string{"task_id": taskID, "status": "cancelled", "stage_detail": "上传已由用户主动取消"})
+		return
+	}
+
+	writeJSON(w, map[string]interface{}{
+		"task_id":      taskID,
+		"status":       "completed",
+		"stage_detail": curDetail,
+		"zip_size":     zipSize,
+		"file_count":   fileCount,
+	})
+}
+
+// handleZipEntries 读取 ZIP 文件夹内部目录树（方案 B：优先命中本地缓存，否则仅按需拉取末尾切片解析）
+func (s *WebServer) handleZipEntries(w http.ResponseWriter, r *http.Request) {
+	vPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if vPath == "" {
+		http.Error(w, "缺少 path 参数", 400)
+		return
+	}
+	s.engine.indexLock.RLock()
+	node, exists := s.engine.masterIndex.Files[vPath]
+	s.engine.indexLock.RUnlock()
+
+	if !exists || !node.IsZipFolder {
+		http.Error(w, "未找到对应的 ZIP 文件夹", 404)
+		return
+	}
+
+	entries, err := s.engine.GetZipFolderEntries(node)
+	if err != nil {
+		s.engine.LogError("PREVIEW", fmt.Sprintf("读取 ZIP 目录失败 [%s]: %v", node.Name, err))
+		http.Error(w, "读取 ZIP 目录失败: "+err.Error(), 500)
+		return
+	}
+
+	writeJSON(w, map[string]interface{}{
+		"status":       "ok",
+		"zip_path":     node.VirtualPath,
+		"zip_name":     node.Name,
+		"zip_size":     node.Size,
+		"direct_count": node.DirectCount,
+		"entries":      entries,
+	})
+}
+
+// handleZipPreview 方案 B 按需局部拉片预览 ZIP 内部单个文件（支持图片、视频 Range 边下边播、音频、PDF、纯文本/代码）
+func (s *WebServer) handleZipPreview(w http.ResponseWriter, r *http.Request) {
+	vPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	rawInner := strings.TrimSpace(r.URL.Query().Get("inner"))
+	if vPath == "" || rawInner == "" {
+		http.Error(w, "缺少 path 或 inner 参数", 400)
+		return
+	}
+	cleanInner, err := sanitizeZipEntryRelPath(rawInner)
+	if err != nil {
+		http.Error(w, "非法内部文件路径: "+err.Error(), 400)
+		return
+	}
+
+	s.engine.indexLock.RLock()
+	node, exists := s.engine.masterIndex.Files[vPath]
+	s.engine.indexLock.RUnlock()
+	if !exists || !node.IsZipFolder {
+		http.Error(w, "未找到对应的 ZIP 文件夹", 404)
+		return
+	}
+
+	entries, err := s.engine.GetZipFolderEntries(node)
+	if err != nil {
+		http.Error(w, "读取 ZIP 目录失败: "+err.Error(), 500)
+		return
+	}
+
+	var target *ZipEntryInfo
+	for i := range entries {
+		if !entries[i].IsDir && entries[i].Path == cleanInner {
+			target = &entries[i]
+			break
+		}
+	}
+	if target == nil {
+		http.Error(w, "ZIP 文件夹中未找到指定文件", 404)
+		return
+	}
+
+	readerAt, err := s.engine.OpenChunkedZipReaderAt(node)
+	if err != nil {
+		http.Error(w, "初始化按需拉片引擎失败: "+err.Error(), 500)
+		return
+	}
+
+	readSeeker, streamReader, err := OpenZipEntryStream(readerAt, node.Size, *target)
+	if err != nil {
+		http.Error(w, "打开 ZIP 内部文件失败: "+err.Error(), 500)
+		return
+	}
+	if streamReader != nil {
+		defer streamReader.Close()
+	}
+
+	contentType := detectPreviewContentType(target.Name)
+	applyPreviewSecurityHeaders(w, contentType)
+
+	// 文本/代码预览保护：默认最多传输 2MB，防止超大日志文件卡死浏览器 DOM
+	if isTextPreviewExt(target.Name) {
+		const maxTextBytes = 2 * 1024 * 1024
+		var src io.Reader = readSeeker
+		if src == nil {
+			src = streamReader
+		}
+		data, rErr := io.ReadAll(io.LimitReader(src, maxTextBytes+1))
+		if rErr != nil {
+			http.Error(w, "读取文本内容失败: "+rErr.Error(), 500)
+			return
+		}
+		if len(data) > maxTextBytes {
+			data = data[:maxTextBytes]
+			w.Header().Set("X-QMD-Truncated", "1")
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+		return
+	}
+
+	// 支持 ZIP 内部视频的 FFmpeg 实时音频转码兼容（如杜比 E-AC-3/AC-3/DTS MKV）
+	if r.URL.Query().Get("transcode") == "1" {
+		ffmpegBin := findFFmpeg()
+		if ffmpegBin != "" {
+			var src io.Reader = readSeeker
+			if src == nil {
+				src = streamReader
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			applyPreviewSecurityHeaders(w, "video/mp4")
+			w.Header().Set("Cache-Control", "no-cache")
+			args := []string{
+				"-i", "pipe:0",
+				"-c:v", "copy",
+				"-c:a", "aac",
+				"-b:a", "192k",
+				"-ac", "2",
+				"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+				"-f", "mp4",
+				"pipe:1",
+			}
+			cmd := exec.CommandContext(r.Context(), ffmpegBin, args...)
+			cmd.Stdin = src
+			cmd.Stdout = w
+			errBuf := newBoundedStderrBuffer(4096)
+			cmd.Stderr = errBuf
+			_ = cmd.Run()
+			return
+		}
+	}
+
+	// Store 模式：直接走 http.ServeContent，原生支持 HTTP 206 Range 边下边播与进度条拖拽（只拉局部切片）
+	if readSeeker != nil {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Accept-Ranges", "bytes")
+		http.ServeContent(w, r, target.Name, target.ModTime, readSeeker)
+		return
+	}
+
+	// Deflate 模式：若为中小文件且带 Range 请求（例如老 ZIP 里被 Deflate 压过的音视频/PDF），读入内存转 ServeContent 支持 Range；否则流式直出
+	if r.Header.Get("Range") != "" && target.Size > 0 && target.Size <= 50*1024*1024 {
+		buf, rErr := io.ReadAll(io.LimitReader(streamReader, 50*1024*1024+1))
+		if rErr != nil {
+			http.Error(w, "解压文件失败: "+rErr.Error(), 500)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Accept-Ranges", "bytes")
+		http.ServeContent(w, r, target.Name, target.ModTime, bytes.NewReader(buf))
+		return
+	}
+
+	w.Header().Set("Content-Type", contentType)
+	if target.Size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(target.Size, 10))
+	}
+	_, _ = io.Copy(w, streamReader)
 }
 
 // findFFmpeg 智能探测系统中可用的 ffmpeg 执行程序（同级目录优先，其次当前目录与环境变量）
@@ -624,10 +1902,17 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 文件夹打包 ZIP 下载支持
+	// 文件夹打包 ZIP 下载支持（使用随机临时文件避免并发覆盖 + 标准 Content-Disposition 转义）
 	if node.IsDir {
-		zipName := node.Name + ".zip"
-		tempZipPath := filepath.Join("temp", "pkg_"+node.ID+".zip")
+		zipName := sanitizeShareFileName(node.Name) + ".zip"
+		_ = os.MkdirAll("temp", 0755)
+		tmpF, tmpErr := os.CreateTemp("temp", "pkg_"+sanitizeShareFileName(node.ID)+"_*.zip")
+		if tmpErr != nil {
+			http.Error(w, "创建临时打包文件失败: "+tmpErr.Error(), 500)
+			return
+		}
+		tempZipPath := tmpF.Name()
+		_ = tmpF.Close()
 		defer os.Remove(tempZipPath)
 
 		if err := s.engine.DownloadFolderAsZip(node, tempZipPath); err != nil {
@@ -638,34 +1923,36 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 		}
 		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", "attachment; filename=\"" + zipName + "\"")
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": zipName}))
 		http.ServeFile(w, r, tempZipPath)
 		return
 	}
 
-	// 确定落地目录：优先保存至用户配置的下载目录，若未设置则默认存放在 temp 目录下
+	// 确定落地目录：优先保存至用户配置的下载目录，严格防路径穿越
 	configLock.RLock()
 	downloadDir := strings.TrimSpace(GlobalConfig.DownloadDir)
 	configLock.RUnlock()
 
-	// 优先检查用户下载目录或已有缓存中是否已有该文件的完整落盘版本
+	safeNodeName := sanitizeShareFileName(node.Name)
 	targetFilePath := ""
 	if downloadDir != "" {
-		candidate := filepath.Join(downloadDir, node.Name)
-		if _, doneErr := os.Stat(candidate + ".done"); doneErr == nil {
-			targetFilePath = candidate
+		if candidate, pErr := safeJoinUnderDir(downloadDir, safeNodeName); pErr == nil {
+			if _, doneErr := os.Stat(candidate + ".done"); doneErr == nil {
+				// 必须校验体积严格一致，防止不同目录同名文件串读或覆盖下载目录已有文件
+				if fi, stErr := os.Stat(candidate); stErr == nil && !fi.IsDir() && fi.Size() == node.Size {
+					targetFilePath = candidate
+				}
+			}
 		}
 	}
 	if targetFilePath == "" {
 		_ = os.MkdirAll("temp", 0755)
-		candidate := filepath.Join("temp", fmt.Sprintf("%s_%s", node.ID, node.Name))
-		if _, doneErr := os.Stat(candidate + ".done"); doneErr == nil {
-			targetFilePath = candidate
-		} else if _, doneLegacyErr := os.Stat(filepath.Join("temp", node.Name) + ".done"); doneLegacyErr == nil {
-			targetFilePath = filepath.Join("temp", node.Name)
-		} else {
-			targetFilePath = candidate
+		candidate, pErr := safeJoinUnderDir("temp", fmt.Sprintf("%s_%s", sanitizeShareFileName(node.ID), safeNodeName))
+		if pErr != nil {
+			http.Error(w, "非法文件名", 400)
+			return
 		}
+		targetFilePath = candidate
 	}
 
 	partFilePath := targetFilePath + ".part"
@@ -702,12 +1989,18 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	taskID := "task_prev_" + node.ID
-	chunkSize := GlobalConfig.ChunkSizeBytes
+	chunkSize := node.ChunkSizeBytes
+	if chunkSize <= 0 {
+		chunkSize = GetConfigSnapshot().ChunkSizeBytes
+	}
 	if chunkSize <= 0 {
 		chunkSize = 52428799
 	}
 	rawChunkSize := RawChunkSizeFromTarget(chunkSize)
-	totChunks := int((node.Size + rawChunkSize - 1) / rawChunkSize)
+	totChunks := node.TotalChunks
+	if totChunks <= 0 {
+		totChunks = int((node.Size + rawChunkSize - 1) / rawChunkSize)
+	}
 	if totChunks <= 0 {
 		totChunks = 1
 	}
@@ -743,10 +2036,10 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 		task.WritingChunks = nil
 		s.engine.tasksLock.Unlock()
 	} else {
-		// 动态定位已有传输任务 (无论是前台用户下载还是后台预览，统合为同一流水线，杜绝文件句柄冲突)
+		// 动态定位已有传输任务（严格按 VirtualPath 精确匹配，防止不同目录同名文件互相串绑）
 		s.engine.tasksLock.RLock()
 		for _, t := range s.engine.tasks {
-			if (t.Type == "preview" || t.Type == "download") && (t.VirtualPath == vPath || t.FileName == node.Name) && (t.Status == "running" || t.Status == "pending") {
+			if (t.Type == "preview" || t.Type == "download") && t.VirtualPath == vPath && (t.Status == "running" || t.Status == "pending") {
 				taskID = t.TaskID
 				break
 			}
@@ -782,19 +2075,27 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 		// 注意：开启 FFmpeg 音频转码 (transcodeParam == "1") 时，客户端寻道完全由下方的 ?t= 参数接管；
 		// 严禁在此处被浏览器的底层元数据探测 (如读取尾部 cues/moov 的 Range 请求) 误触发游标跳跃！
 		rangeHdr := r.Header.Get("Range")
-		chunkSize := GlobalConfig.ChunkSizeBytes
-		if chunkSize <= 0 {
-			chunkSize = 52428799
-		}
-		rawChunkSize := RawChunkSizeFromTarget(chunkSize)
-
 		targetChunk := 0
 		if transcodeParam != "1" && strings.HasPrefix(rangeHdr, "bytes=") {
 			byteSpec := strings.TrimPrefix(rangeHdr, "bytes=")
-			parts := strings.Split(byteSpec, "-")
-			if len(parts) > 0 && parts[0] != "" {
-				if startByte, sErr := strconv.ParseInt(parts[0], 10, 64); sErr == nil && startByte > 0 {
-					targetChunk = int(startByte/rawChunkSize) + 1
+			if comma := strings.IndexByte(byteSpec, ','); comma != -1 {
+				byteSpec = byteSpec[:comma]
+			}
+			parts := strings.SplitN(strings.TrimSpace(byteSpec), "-", 2)
+			if len(parts) == 2 {
+				if parts[0] != "" {
+					if startByte, sErr := strconv.ParseInt(parts[0], 10, 64); sErr == nil && startByte > 0 {
+						targetChunk = int(startByte/rawChunkSize) + 1
+					}
+				} else if parts[1] != "" && node.Size > 0 {
+					// 兼容后缀范围 Range: bytes=-N（例如播放器探测文件末尾元数据）
+					if suffixLen, sErr := strconv.ParseInt(parts[1], 10, 64); sErr == nil && suffixLen > 0 {
+						startByte := node.Size - suffixLen
+						if startByte < 0 {
+							startByte = 0
+						}
+						targetChunk = int(startByte/rawChunkSize) + 1
+					}
 				}
 			}
 		}
@@ -833,7 +2134,7 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if isTailMetaProbe {
-				s.engine.LogDebug("STREAM", fmt.Sprintf("🎬 [元数据探测] 播放器底层读取尾部分片 #%d 关键元数据 (Cues/moov)，免打断主链路持续拉取", targetChunk))
+				s.engine.LogDebug("STREAM", fmt.Sprintf("探测媒体尾部分片 #%d", targetChunk))
 			} else {
 				// 真实用户拖拽寻道：立即锁定播放游标并掐断旧分片！
 				s.engine.PrioritizeTaskChunk(taskID, targetChunk)
@@ -879,11 +2180,11 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// 边下边播就绪守卫：严格等待首个切片与末尾切片真正落盘
-		isImage := false
+		// 边下边播就绪守卫：图片、文本、音频、PDF 只需首片或完成即放行，视频需首尾元数据切片就绪
+		isFastReadyType := false
 		ext := strings.ToLower(filepath.Ext(node.Name))
-		if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".gif" || ext == ".bmp" {
-			isImage = true
+		if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".gif" || ext == ".bmp" || ext == ".svg" || ext == ".pdf" || ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".m4a" || ext == ".flac" || ext == ".aac" || ext == ".opus" || isTextPreviewExt(node.Name) {
+			isFastReadyType = true
 		}
 
 		timeout := time.After(60 * time.Second)
@@ -907,7 +2208,7 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 					break waitLoop
 				}
 
-				if isImage {
+				if isFastReadyType {
 					if curStatus == "completed" || len(completedChunks) > 0 {
 						break waitLoop
 					}
@@ -936,24 +2237,35 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// 严格安全守护：若首分片或末分片仍未落盘，绝不下发 0 字节脏数据击溃浏览器！
-		if !isImage && !isComplete {
+		// 严格安全守护：无论何种文件类型，任务失败/取消或目标分片超时未就绪时绝不下发预分配全零 .part 脏数据
+		if !isComplete {
 			s.engine.tasksLock.RLock()
 			cChunks := append([]int(nil), task.CompletedChunks...)
 			tStatus := task.Status
+			tErr := task.Error
 			s.engine.tasksLock.RUnlock()
 
-			hasC1 := false
-			for _, c := range cChunks {
-				if c == 1 {
-					hasC1 = true
-					break
-				}
+			if tStatus == "failed" || tStatus == "cancelled" {
+				http.Error(w, "分片缓冲异常中断: "+tErr, http.StatusInternalServerError)
+				return
 			}
-			// 仅当首切片未就绪且任务异常中断时报错；流式缓冲中绝不下发 503 中断浏览器媒体管道
-			if !hasC1 && tStatus != "completed" {
-				if tStatus == "failed" || tStatus == "cancelled" {
-					http.Error(w, "分片缓冲异常中断: "+task.Error, 500)
+			if tStatus != "completed" {
+				hasChunk := func(idx int) bool {
+					for _, c := range cChunks {
+						if c == idx {
+							return true
+						}
+					}
+					return false
+				}
+				if targetChunk > 0 && !hasChunk(targetChunk) {
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, "目标分片缓冲超时，请稍后重试", http.StatusServiceUnavailable)
+					return
+				}
+				if targetChunk == 0 && !hasChunk(1) {
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, "首分片缓冲超时，请稍后重试", http.StatusServiceUnavailable)
 					return
 				}
 			}
@@ -963,20 +2275,28 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 	// 检查是否开启了 FFmpeg 实时音频转码兼容模式 (针对浏览器无法原生解码杜比 E-AC-3/AC-3/DTS 的 MKV 视频)
 	ffmpegBin := findFFmpeg()
 	if transcodeParam == "1" && ffmpegBin != "" {
-		startTimeSec := "0"
-		if tSec := r.URL.Query().Get("t"); tSec != "" {
-			startTimeSec = tSec
+		startSecVal := 0.0
+		if tSec := strings.TrimSpace(r.URL.Query().Get("t")); tSec != "" {
+			if parsedT, tErr := strconv.ParseFloat(tSec, 64); tErr == nil && !math.IsNaN(parsedT) && !math.IsInf(parsedT, 0) && parsedT >= 0 && parsedT <= 86400*7 {
+				startSecVal = parsedT
+			}
 		}
+		startTimeSec := strconv.FormatFloat(startSecVal, 'f', 3, 64)
 
 		// 关键联动：当转码请求指定了时间戳 t (如 t=8706)，必须精准换算对应分片并触发云端紧急插队落盘！
 		if !isComplete {
-			startSecF, _ := strconv.ParseFloat(startTimeSec, 64)
+			startSecF := startSecVal
 			durSecF, _ := strconv.ParseFloat(r.URL.Query().Get("dur"), 64)
 			if durSecF <= 0 {
 				durSecF = 7200 // 兜底 2 小时
 			}
 
+			configLock.RLock()
 			chunkSize := GlobalConfig.ChunkSizeBytes
+			configLock.RUnlock()
+			if node.ChunkSizeBytes > 0 {
+				chunkSize = node.ChunkSizeBytes
+			}
 			if chunkSize <= 0 {
 				chunkSize = 52428799
 			}
@@ -998,7 +2318,7 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 			taskID := "task_prev_" + node.ID
 			s.engine.tasksLock.RLock()
 			for _, t := range s.engine.tasks {
-				if (t.Type == "preview" || t.Type == "download") && (t.VirtualPath == vPath || t.FileName == node.Name) && (t.Status == "running" || t.Status == "pending" || t.Status == "completed") {
+				if (t.Type == "preview" || t.Type == "download") && t.VirtualPath == vPath && (t.Status == "running" || t.Status == "pending" || t.Status == "completed") {
 					taskID = t.TaskID
 					break
 				}
@@ -1037,7 +2357,7 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 			targetReady := hasTargetInit && (hasNextInit || (totalChks > 0 && targetChunk >= totalChks))
 
 			if !targetReady {
-				s.engine.LogInfo("STREAM", fmt.Sprintf("🎬 [流式寻道] 播放器跳转至 %ss (对应分片 #%d)，防跳尾连续安全缓冲筹备中，调度器全力拉取起播切片...", startTimeSec, targetChunk))
+				s.engine.LogDebug("STREAM", fmt.Sprintf("寻道至 %ss (分片 #%d)，等待缓冲", startTimeSec, targetChunk))
 
 				waitTimeout := time.After(90 * time.Second)
 				checkTicker := time.NewTicker(100 * time.Millisecond)
@@ -1114,14 +2434,15 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 					s.engine.tasksLock.RUnlock()
 
 					if tStatus == "cancelled" {
-						s.engine.LogInfo("STREAM", fmt.Sprintf("✔ [寻道取消] 预览浮窗已关闭，退出分片 #%d 转码等待", targetChunk))
+						s.engine.LogDebug("STREAM", fmt.Sprintf("预览已关闭，退出分片 #%d 等待", targetChunk))
 						return
 					}
-					s.engine.LogWarn("STREAM", fmt.Sprintf("⚠️ [寻道缓冲超时] 分片 #%d 尚未完成落盘，挂起转码以防 FFmpeg 读空跳转至尾部！", targetChunk))
+					s.engine.LogWarn("STREAM", fmt.Sprintf("寻道缓冲超时: 分片 #%d 未就绪", targetChunk))
+					http.Error(w, "流式寻道缓冲超时，请稍后重试", http.StatusGatewayTimeout)
 					return
 				}
 			} else {
-				s.engine.LogInfo("STREAM", fmt.Sprintf("🎬 [流式寻道] 播放器跳转至 %ss (对应分片 #%d)，双分片连续安全缓冲已就绪，立即起播并持续向后预拉取", startTimeSec, targetChunk))
+				s.engine.LogDebug("STREAM", fmt.Sprintf("寻道至 %ss (分片 #%d) 缓冲就绪", startTimeSec, targetChunk))
 			}
 		}
 
@@ -1142,22 +2463,23 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 			"pipe:1",
 		}
 
-		cmd := exec.Command(ffmpegBin, args...)
+		// 绑定 r.Context()，客户端关窗或寻道立即终止 FFmpeg 子进程，杜绝僵尸进程与 Windows 文件锁残留
+		cmd := exec.CommandContext(r.Context(), ffmpegBin, args...)
 		cmd.Stdout = w
-		var errBuf bytes.Buffer
-		cmd.Stderr = &errBuf
+		errBuf := newBoundedStderrBuffer(4096)
+		cmd.Stderr = errBuf
 
-	s.engine.LogInfo("PREVIEW", fmt.Sprintf("🎧 [FFmpeg 实时音频转码] 启动音频兼容管道 (转码 AAC): %s (从 %ss 起播)", node.Name, startTimeSec))
+		s.engine.LogDebug("PREVIEW", fmt.Sprintf("FFmpeg 音频转码: %s (%ss)", node.Name, startTimeSec))
 		if runErr := cmd.Run(); runErr != nil {
 			if r.Context().Err() != nil {
-				s.engine.LogInfo("PREVIEW", "✔ [播放通道交接] 客户端寻道跳转或关闭浮窗，旧转码管道平滑断开")
+				s.engine.LogDebug("PREVIEW", "客户端断开，停止音频转码")
 				return
 			}
 			errStr := strings.TrimSpace(errBuf.String())
 			if len(errStr) > 300 {
 				errStr = errStr[len(errStr)-300:]
 			}
-			s.engine.LogWarn("PREVIEW", fmt.Sprintf("⚠️ [FFmpeg 转码管道退出] 状态: %v, 日志: %s", runErr, errStr))
+			s.engine.LogWarn("PREVIEW", fmt.Sprintf("FFmpeg 异常退出: %v (%s)", runErr, errStr))
 		}
 		return
 	}
@@ -1182,33 +2504,26 @@ func (s *WebServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 智能识别并注入真实标准 MIME 类型 (优先确保常见音视频格式规范，彻底绕过 Windows 注册表篡改)
-	ext := strings.ToLower(filepath.Ext(node.Name))
-	var contentType string
-	switch ext {
-	case ".mp4":
-		contentType = "video/mp4"
-	case ".webm":
-		contentType = "video/webm"
-	case ".mov":
-		contentType = "video/quicktime"
-	case ".mkv":
-		contentType = "video/webm" // WebM 与 Matroska (MKV) 格式同构，激发现代浏览器 Matroska/EBML 原生解析器，保障 Cues 簇时间跳转
-	case ".jpg", ".jpeg":
-		contentType = "image/jpeg"
-	case ".png":
-		contentType = "image/png"
-	case ".webp":
-		contentType = "image/webp"
-	case ".gif":
-		contentType = "image/gif"
-	case ".mp3":
-		contentType = "audio/mpeg"
-	default:
-		contentType = mime.TypeByExtension(ext)
-		if contentType == "" {
-			contentType = "application/octet-stream"
+	// 统一识别标准 MIME 类型（支持图片、视频、音频、PDF、纯文本/代码，强制防同源脚本执行）
+	contentType := detectPreviewContentType(node.Name)
+	applyPreviewSecurityHeaders(w, contentType)
+
+	// 纯文本/代码上限保护（最大 2MB，防止超大文本拖垮浏览器）
+	if isTextPreviewExt(node.Name) {
+		const maxTextBytes = 2 * 1024 * 1024
+		data, rErr := io.ReadAll(io.LimitReader(file, maxTextBytes+1))
+		if rErr != nil {
+			http.Error(w, "读取文本内容失败: "+rErr.Error(), 500)
+			return
 		}
+		if len(data) > maxTextBytes {
+			data = data[:maxTextBytes]
+			w.Header().Set("X-QMD-Truncated", "1")
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+		return
 	}
 
 	w.Header().Set("Content-Type", contentType)
@@ -1234,67 +2549,46 @@ func (s *WebServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(vPath, "/")
 	name := parts[len(parts)-1]
 
-	// 若指定了目标隔离空间且不等于当前空间，向目标隔离空间主索引写入
+	// 若指定了目标隔离空间且不等于当前空间，通过统一事务方法安全写入目标空间主索引
 	if targetFolder != "" && targetFolder != ToDisplayFolder(currentFolder) && ToCanonicalFolder(targetFolder) != currentFolder {
 		targetCanonical := ToCanonicalFolder(targetFolder)
-		cli := NewIMAPClient(GlobalConfig.IMAPServer, GlobalConfig.Email, GlobalConfig.IMAPAuthCode)
-		if err := cli.Connect(); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		defer cli.Close()
-
-		if err := cli.EnsureAndSelectFolder(targetCanonical); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		headers, _ := cli.FetchAllHeadersFast()
-		var bestIdx uint32
-		var bestVer int64 = 0
-		for _, th := range headers {
-			if strings.HasPrefix(th.Subject, "[QMD:INDEX]|") {
-				p := strings.Split(th.Subject, "|")
-				if len(p) >= 2 && strings.HasPrefix(p[1], "v") {
-					var v int64
-					fmt.Sscanf(p[1][1:], "%d", &v)
-					if v > bestVer {
-						bestVer = v
-						bestIdx = th.SeqNum
+		if _, err := s.engine.UpdateRemoteFolderIndex(targetCanonical, func(targetIdx *MasterIndex) error {
+			if existing, ok := targetIdx.Files[vPath]; ok && !existing.IsDir {
+				return fmt.Errorf("目标路径已存在同名文件或压缩文件夹: %s", name)
+			}
+			// 自动补齐父级目录（若父级被非目录占用则拒绝）
+			segs := strings.Split(strings.Trim(vPath, "/"), "/")
+			curDir := ""
+			for i := 0; i < len(segs)-1; i++ {
+				curDir += "/" + segs[i]
+				if existing, ok := targetIdx.Files[curDir]; ok {
+					if !existing.IsDir {
+						return fmt.Errorf("父路径已存在同名文件或压缩文件夹: %s", curDir)
 					}
+					continue
+				}
+				targetIdx.Files[curDir] = FileNode{
+					ID:          fmt.Sprintf("dir_%d_%d", time.Now().UnixNano(), i),
+					Name:        segs[i],
+					VirtualPath: curDir,
+					IsDir:       true,
+					StorageType: StorageTypeDir,
+					ModTime:     time.Now(),
 				}
 			}
-		}
-
-		var targetIdx MasterIndex
-		if bestIdx > 0 {
-			if raw, rErr := cli.FetchRawMessageBody(bestIdx); rErr == nil {
-				enc := extractAttachmentFromMIME(raw)
-				if plain, dErr := s.engine.DecryptData(enc); dErr == nil {
-					_ = json.Unmarshal(plain, &targetIdx)
+			if _, ok := targetIdx.Files[vPath]; !ok {
+				targetIdx.Files[vPath] = FileNode{
+					ID:          fmt.Sprintf("dir_%d", time.Now().UnixNano()),
+					Name:        name,
+					VirtualPath: vPath,
+					IsDir:       true,
+					StorageType: StorageTypeDir,
+					ModTime:     time.Now(),
 				}
 			}
-		}
-		if targetIdx.Files == nil {
-			targetIdx.Files = make(map[string]FileNode)
-		}
-		targetIdx.Files[vPath] = FileNode{
-			ID:          fmt.Sprintf("dir_%d", time.Now().UnixNano()),
-			Name:        name,
-			VirtualPath: vPath,
-			IsDir:       true,
-			StorageType: StorageTypeDir,
-			ModTime:     time.Now(),
-		}
-		targetIdx.Version = bestVer + 1
-		targetIdx.LastUpdated = time.Now()
-
-		data, _ := json.Marshal(targetIdx)
-		encData, _ := s.engine.EncryptData(data)
-		subj := fmt.Sprintf("[QMD:INDEX]|v%06d|%d", targetIdx.Version, time.Now().Unix())
-		meta := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(`{"ver":%d}`, targetIdx.Version)))
-		mime := s.engine.BuildMIMEMessage(subj, meta, "master_index.dat", encData)
-		if err := cli.AppendDirectMessage(targetCanonical, subj, meta, mime); err != nil {
-			http.Error(w, err.Error(), 500)
+			return nil
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		writeJSON(w, map[string]string{"status": "ok"})
@@ -1302,6 +2596,27 @@ func (s *WebServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.engine.indexLock.Lock()
+	if existing, ok := s.engine.masterIndex.Files[vPath]; ok {
+		if !existing.IsDir {
+			s.engine.indexLock.Unlock()
+			http.Error(w, fmt.Sprintf("目标路径已存在同名文件或压缩文件夹: %s", name), http.StatusConflict)
+			return
+		}
+		s.engine.indexLock.Unlock()
+		writeJSON(w, map[string]string{"status": "ok"})
+		return
+	}
+	// 检查父级目录不得与已有文件或 ZIP 文件夹冲突
+	segs := strings.Split(strings.Trim(vPath, "/"), "/")
+	curDir := ""
+	for i := 0; i < len(segs)-1; i++ {
+		curDir += "/" + segs[i]
+		if existing, ok := s.engine.masterIndex.Files[curDir]; ok && !existing.IsDir {
+			s.engine.indexLock.Unlock()
+			http.Error(w, fmt.Sprintf("父路径已存在同名文件或压缩文件夹: %s", curDir), http.StatusConflict)
+			return
+		}
+	}
 	s.engine.masterIndex.Files[vPath] = FileNode{
 		ID:          fmt.Sprintf("dir_%d", time.Now().UnixNano()),
 		Name:        name,
@@ -1313,9 +2628,9 @@ func (s *WebServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	s.engine.masterIndex.Version++
 	s.engine.indexLock.Unlock()
 
-	s.engine.Log(fmt.Sprintf("[新建文件夹] 创建空文件夹: %s", vPath))
+	s.engine.LogInfo("INDEX", fmt.Sprintf("新建文件夹: %s", vPath))
 	if err := s.engine.SyncMasterIndexToCloud(); err != nil {
-		s.engine.Log(fmt.Sprintf("❌ 新建文件夹后主索引同步云端失败: %v", err))
+		s.engine.LogError("INDEX", fmt.Sprintf("新建文件夹同步索引失败: %v", err))
 	}
 	writeJSON(w, map[string]string{"status": "ok"})
 }
@@ -1346,30 +2661,28 @@ func (s *WebServer) handleCopy(w http.ResponseWriter, r *http.Request) {
 	currentFolderDisplay := ToDisplayFolder(currentFolderCanonical)
 	configLock.RUnlock()
 
-	// 1. 跨隔离空间物理复制 (target_folder 存在且不等于当前空间)
+	// 1. 跨隔离空间批量物理复制（单次报头扫描 + 单次批量 COPY + 单次目标索引提交）
 	if strings.TrimSpace(req.TargetFolder) != "" &&
 		req.TargetFolder != currentFolderDisplay &&
 		ToCanonicalFolder(req.TargetFolder) != currentFolderCanonical {
 
-		for _, p := range req.Paths {
-			if err := s.engine.CopyFileToFolder(p, req.TargetFolder, req.TargetDir); err != nil {
-				s.engine.LogError("SYSTEM", fmt.Sprintf("❌ [跨空间复制失败] %s -> [%s]: %v", p, req.TargetFolder, err))
-				writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
-				return
-			}
+		if err := s.engine.CopyFilesToFolder(req.Paths, req.TargetFolder, req.TargetDir); err != nil {
+			s.engine.LogError("SYSTEM", fmt.Sprintf("跨空间批量复制失败 -> [%s]: %v", req.TargetFolder, err))
+			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+			return
 		}
-		s.engine.LogInfo("SYSTEM", fmt.Sprintf("📋 [跨空间复制成功] 成功将 %d 个项目克隆至隔离空间: [%s] (目标路径: %s)", len(req.Paths), req.TargetFolder, req.TargetDir))
+		s.engine.LogInfo("SYSTEM", fmt.Sprintf("已跨空间复制 %d 项至 [%s]:%s", len(req.Paths), req.TargetFolder, req.TargetDir))
 		writeJSON(w, map[string]string{"status": "ok"})
 		return
 	}
 
 	// 2. 本空间内部快速复制 (CoW 零网络流量)
 	if err := s.engine.CopyItems(req.Paths, req.TargetDir); err != nil {
-		s.engine.LogError("SYSTEM", fmt.Sprintf("❌ [复制失败] 复制项目至 [%s] 失败: %v", req.TargetDir, err))
+		s.engine.LogError("SYSTEM", fmt.Sprintf("复制至 [%s] 失败: %v", req.TargetDir, err))
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.engine.LogInfo("SYSTEM", fmt.Sprintf("📋 [复制完成] 成功复制 %d 个项目至: %s", len(req.Paths), req.TargetDir))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已复制 %d 项至 %s", len(req.Paths), req.TargetDir))
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
@@ -1398,30 +2711,28 @@ func (s *WebServer) handleMove(w http.ResponseWriter, r *http.Request) {
 	currentFolderDisplay := ToDisplayFolder(currentFolderCanonical)
 	configLock.RUnlock()
 
-	// 1. 若指定了跨隔离空间物理迁移 (target_folder 存在且不等于当前空间)
+	// 1. 跨隔离空间批量物理迁移（单次报头扫描 + 单次批量 COPY + 单次双端索引提交）
 	if strings.TrimSpace(req.TargetFolder) != "" &&
 		req.TargetFolder != currentFolderDisplay &&
 		ToCanonicalFolder(req.TargetFolder) != currentFolderCanonical {
 
-		for _, p := range req.Paths {
-			if err := s.engine.MoveFileToFolder(p, req.TargetFolder, req.TargetDir); err != nil {
-				s.engine.LogError("SYSTEM", fmt.Sprintf("❌ [跨空间移动失败] %s -> [%s]: %v", p, req.TargetFolder, err))
-				writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
-				return
-			}
+		if err := s.engine.MoveFilesToFolder(req.Paths, req.TargetFolder, req.TargetDir); err != nil {
+			s.engine.LogError("SYSTEM", fmt.Sprintf("跨空间批量移动失败 -> [%s]: %v", req.TargetFolder, err))
+			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+			return
 		}
-		s.engine.LogInfo("SYSTEM", fmt.Sprintf("📦 [跨空间迁移成功] 成功将 %d 个项目迁移至隔离空间: [%s]", len(req.Paths), req.TargetFolder))
+		s.engine.LogInfo("SYSTEM", fmt.Sprintf("已跨空间移动 %d 项至 [%s]", len(req.Paths), req.TargetFolder))
 		writeJSON(w, map[string]string{"status": "ok"})
 		return
 	}
 
 	// 2. 本空间内部普通移动
 	if err := s.engine.MoveItems(req.Paths, req.TargetDir); err != nil {
-		s.engine.LogError("SYSTEM", fmt.Sprintf("❌ [移动失败] 移动项目至 [%s] 失败: %v", req.TargetDir, err))
+		s.engine.LogError("SYSTEM", fmt.Sprintf("移动至 [%s] 失败: %v", req.TargetDir, err))
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.engine.LogInfo("SYSTEM", fmt.Sprintf("📦 [移动完成] 成功移动 %d 个项目至: %s", len(req.Paths), req.TargetDir))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已移动 %d 项至 %s", len(req.Paths), req.TargetDir))
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
@@ -1430,11 +2741,11 @@ func (s *WebServer) handleRename(w http.ResponseWriter, r *http.Request) {
 	newPath := strings.ReplaceAll(r.FormValue("new_path"), "\\", "/")
 
 	if err := s.engine.RenameFileNode(oldPath, newPath); err != nil {
-		s.engine.LogError("SYSTEM", fmt.Sprintf("❌ [重命名失败] %s -> %s: %v", oldPath, newPath, err))
+		s.engine.LogError("SYSTEM", fmt.Sprintf("重命名失败 %s -> %s: %v", oldPath, newPath, err))
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.engine.LogInfo("SYSTEM", fmt.Sprintf("✏️ [重命名] 成功更名: %s -> %s", oldPath, newPath))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已重命名: %s -> %s", oldPath, newPath))
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
@@ -1442,11 +2753,11 @@ func (s *WebServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	path := r.FormValue("path")
 
 	if err := s.engine.DeleteFileFromStorage(path); err != nil {
-		s.engine.LogError("SYSTEM", fmt.Sprintf("❌ [删除失败] 物理删除失败 [%s]: %v", path, err))
+		s.engine.LogError("SYSTEM", fmt.Sprintf("删除失败 [%s]: %v", path, err))
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.engine.LogInfo("SYSTEM", fmt.Sprintf("🗑️ [删除完成] 成功物理删除云端文件及关联切片: %s", path))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已删除: %s", path))
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
@@ -1469,88 +2780,259 @@ func (s *WebServer) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.engine.DeleteMultipleItems(req.Paths); err != nil {
-		s.engine.LogError("SYSTEM", fmt.Sprintf("❌ [批量删除失败] %d 个项目删除受阻: %v", len(req.Paths), err))
+		s.engine.LogError("SYSTEM", fmt.Sprintf("批量删除 %d 项失败: %v", len(req.Paths), err))
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	s.engine.LogInfo("SYSTEM", fmt.Sprintf("🗑️ [批量删除] 成功物理删除 %d 个项目并同步主索引", len(req.Paths)))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已删除 %d 项", len(req.Paths)))
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
-func (s *WebServer) handleCompact(w http.ResponseWriter, r *http.Request) {
-	if !s.engine.imapClient.connected {
-		http.Error(w, "邮箱未连入", 400)
+func cloneHealthCheckReport(src *HealthCheckReport) *HealthCheckReport {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.OrphanFiles) > 0 {
+		cp.OrphanFiles = append([]FileNode(nil), src.OrphanFiles...)
+	}
+	if len(src.OrphanChunkSeqs) > 0 {
+		cp.OrphanChunkSeqs = append([]uint32(nil), src.OrphanChunkSeqs...)
+	}
+	if len(src.OrphanChunkUIDs) > 0 {
+		cp.OrphanChunkUIDs = append([]uint32(nil), src.OrphanChunkUIDs...)
+	}
+	if len(src.OrphanDraftUIDs) > 0 {
+		cp.OrphanDraftUIDs = append([]uint32(nil), src.OrphanDraftUIDs...)
+	}
+	if len(src.OrphanInboxUIDs) > 0 {
+		cp.OrphanInboxUIDs = append([]uint32(nil), src.OrphanInboxUIDs...)
+	}
+	if len(src.IncompleteFiles) > 0 {
+		cp.IncompleteFiles = append([]string(nil), src.IncompleteFiles...)
+	}
+	if len(src.GhostEntries) > 0 {
+		cp.GhostEntries = append([]string(nil), src.GhostEntries...)
+	}
+	return &cp
+}
+
+func (s *WebServer) currentHealthContext() (epoch int64, folder string, idxVer int64) {
+	if s.engine != nil {
+		epoch = s.engine.AccountEpoch()
+		s.engine.indexLock.RLock()
+		idxVer = s.engine.masterIndex.Version
+		s.engine.indexLock.RUnlock()
+	}
+	configLock.RLock()
+	folder = GlobalConfig.StorageFolder
+	configLock.RUnlock()
+	return epoch, folder, idxVer
+}
+
+func (s *WebServer) setCachedHealthReport(rep *HealthCheckReport) {
+	if rep == nil {
 		return
 	}
-	savedMails, newPacks, err := s.engine.RunDeepCompaction()
-	if err != nil {
-		http.Error(w, err.Error(), 500)
+	epoch, folder, idxVer := s.currentHealthContext()
+	if rep.TargetFolder != "" {
+		folder = rep.TargetFolder
+	}
+	s.healthCacheMu.Lock()
+	s.healthCache = &cachedHealthCheck{
+		report:         cloneHealthCheckReport(rep),
+		accountEpoch:   epoch,
+		targetFolder:   folder,
+		masterIndexVer: idxVer,
+		hasMainScan:    true,
+		createdAt:      time.Now(),
+	}
+	s.healthCacheMu.Unlock()
+}
+
+func (s *WebServer) mergeExternalResidualsIntoCache(ext *ExternalResidualsReport) {
+	if ext == nil {
 		return
 	}
-	writeJSON(w, map[string]interface{}{
-		"status":      "ok",
-		"saved_mails": savedMails,
-		"new_packs":   newPacks,
-	})
+	epoch, folder, idxVer := s.currentHealthContext()
+	s.healthCacheMu.Lock()
+	defer s.healthCacheMu.Unlock()
+	if s.healthCache != nil &&
+		s.healthCache.report != nil &&
+		s.healthCache.accountEpoch == epoch &&
+		s.healthCache.targetFolder == folder &&
+		s.healthCache.masterIndexVer == idxVer &&
+		time.Since(s.healthCache.createdAt) <= healthReportCacheTTL {
+		s.healthCache.report.DraftsFolder = ext.DraftsFolder
+		s.healthCache.report.OrphanDraftUIDs = append([]uint32(nil), ext.OrphanDraftUIDs...)
+		s.healthCache.report.OrphanDraftsCount = ext.OrphanDraftsCount
+		s.healthCache.report.OrphanInboxUIDs = append([]uint32(nil), ext.OrphanInboxUIDs...)
+		s.healthCache.report.OrphanInboxCount = ext.OrphanInboxCount
+		s.healthCache.createdAt = time.Now()
+		return
+	}
+	// 若无有效主扫描缓存，记录外部残留结果但标记 hasMainScan=false，修复时仍会补扫主空间
+	s.healthCache = &cachedHealthCheck{
+		report: &HealthCheckReport{
+			MasterIndexVer:    idxVer,
+			TargetFolder:      folder,
+			DraftsFolder:      ext.DraftsFolder,
+			OrphanDraftUIDs:   append([]uint32(nil), ext.OrphanDraftUIDs...),
+			OrphanDraftsCount: ext.OrphanDraftsCount,
+			OrphanInboxUIDs:   append([]uint32(nil), ext.OrphanInboxUIDs...),
+			OrphanInboxCount:  ext.OrphanInboxCount,
+			Message:           ext.Message,
+		},
+		accountEpoch:   epoch,
+		targetFolder:   folder,
+		masterIndexVer: idxVer,
+		hasMainScan:    false,
+		createdAt:      time.Now(),
+	}
+}
+
+func (s *WebServer) getValidCachedHealthReport() *HealthCheckReport {
+	rep, _ := s.getValidCachedHealthReportWithFlag()
+	return rep
+}
+
+func (s *WebServer) getValidCachedHealthReportWithFlag() (*HealthCheckReport, bool) {
+	epoch, folder, idxVer := s.currentHealthContext()
+	s.healthCacheMu.Lock()
+	defer s.healthCacheMu.Unlock()
+	if s.healthCache == nil || s.healthCache.report == nil {
+		return nil, false
+	}
+	if s.healthCache.accountEpoch != epoch ||
+		s.healthCache.targetFolder != folder ||
+		s.healthCache.masterIndexVer != idxVer ||
+		time.Since(s.healthCache.createdAt) > healthReportCacheTTL {
+		s.healthCache = nil
+		return nil, false
+	}
+	return cloneHealthCheckReport(s.healthCache.report), s.healthCache.hasMainScan
+}
+
+func (s *WebServer) invalidateHealthReportCache() {
+	s.healthCacheMu.Lock()
+	s.healthCache = nil
+	s.healthCacheMu.Unlock()
 }
 
 func (s *WebServer) handleHealthCheck(w http.ResponseWriter, r *http.Request) {
-	if !s.engine.imapClient.connected {
+	if s.engine == nil || s.engine.imapClient == nil || !s.engine.imapClient.IsConnected() {
 		writeJSON(w, map[string]interface{}{
 			"error": "邮箱尚未连入，请先在设置中填写授权码完成初始化",
 		})
 		return
 	}
-	report, err := s.checker.RunHealthCheck()
+
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if scope == "residuals" {
+		ext, err := s.checker.ScanExternalResiduals()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		s.mergeExternalResidualsIntoCache(ext)
+		writeJSON(w, ext)
+		return
+	}
+
+	includeResiduals := r.URL.Query().Get("include_residuals") == "1"
+	report, err := s.checker.RunHealthCheckWithOptions(HealthCheckOptions{
+		IncludeResiduals: includeResiduals,
+	})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	s.setCachedHealthReport(report)
 	writeJSON(w, report)
 }
 
 func (s *WebServer) handleHealthRepair(w http.ResponseWriter, r *http.Request) {
-	s.engine.Log("[对账重构] 用户触发：开始执行云端数据对齐与主索引重构...")
-	rep, err := s.checker.RunHealthCheck()
-	if err != nil {
-		s.engine.Log("❌ [对账重构] 云端对账扫描失败: " + err.Error())
-		writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
-		return
+	s.engine.LogInfo("INDEX", "开始存储对账修复")
+
+	rep, hasMainScan := s.getValidCachedHealthReportWithFlag()
+	if rep != nil && hasMainScan {
+		s.engine.LogDebug("INDEX", "复用短时对账扫描快照执行修复，免除二次全量扫描")
+	} else {
+		cachedResiduals := rep
+		var err error
+		rep, err = s.checker.RunHealthCheck()
+		if err != nil {
+			s.engine.LogError("INDEX", "对账扫描失败: "+err.Error())
+			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+			return
+		}
+		if cachedResiduals != nil {
+			rep.DraftsFolder = cachedResiduals.DraftsFolder
+			rep.OrphanDraftUIDs = append([]uint32(nil), cachedResiduals.OrphanDraftUIDs...)
+			rep.OrphanDraftsCount = cachedResiduals.OrphanDraftsCount
+			rep.OrphanInboxUIDs = append([]uint32(nil), cachedResiduals.OrphanInboxUIDs...)
+			rep.OrphanInboxCount = cachedResiduals.OrphanInboxCount
+		}
 	}
+	defer s.invalidateHealthReportCache()
 
 	repairedCount := len(rep.OrphanFiles)
 	ghostCount := len(rep.GhostEntries)
-	orphanChunksCount := len(rep.OrphanChunkSeqs)
-
-	if repairedCount > 0 {
-		s.engine.Log(fmt.Sprintf("[对账重构] 正在补录入库 %d 个未入库完好文件...", repairedCount))
-		if rErr := s.checker.RepairOrphans(rep.OrphanFiles); rErr != nil {
-			s.engine.Log("⚠️ [对账重构] 补录过程提示: " + rErr.Error())
-		}
+	orphanChunksCount := len(rep.OrphanChunkUIDs)
+	if orphanChunksCount == 0 {
+		orphanChunksCount = len(rep.OrphanChunkSeqs)
 	}
+	orphanDraftsCount := 0
+	orphanInboxCount := 0
 
-	if ghostCount > 0 {
-		s.engine.Log(fmt.Sprintf("[对账重构] 正在剔除 %d 个断链死条目...", ghostCount))
-		if gErr := s.checker.RepairPurgeGhosts(rep.GhostEntries); gErr != nil {
-			s.engine.Log("⚠️ [对账重构] 剔除过程提示: " + gErr.Error())
+	if repairedCount > 0 || ghostCount > 0 {
+		if repairedCount > 0 {
+			s.engine.LogInfo("INDEX", fmt.Sprintf("补录 %d 项孤儿文件", repairedCount))
+		}
+		if ghostCount > 0 {
+			s.engine.LogInfo("INDEX", fmt.Sprintf("清理 %d 项失效索引", ghostCount))
+		}
+		if err := s.checker.RepairOrphansAndGhosts(rep.OrphanFiles, rep.GhostEntries); err != nil {
+			s.engine.LogWarn("INDEX", "索引更新提示: "+err.Error())
 		}
 	}
 
 	if orphanChunksCount > 0 {
-		s.engine.Log(fmt.Sprintf("[对账重构] 正在物理彻底抹除 %d 封无主残留切片邮件...", orphanChunksCount))
-		if pErr := s.checker.RepairPurgeOrphanChunks(rep.OrphanChunkSeqs); pErr != nil {
-			s.engine.Log("⚠️ [对账重构] 清理切片提示: " + pErr.Error())
+		s.engine.LogInfo("INDEX", fmt.Sprintf("清理 %d 封残留分片", orphanChunksCount))
+		var pErr error
+		if len(rep.OrphanChunkUIDs) > 0 {
+			pErr = s.checker.RepairPurgeOrphanChunkUIDs(rep.TargetFolder, rep.OrphanChunkUIDs)
+		} else {
+			pErr = s.checker.RepairPurgeOrphanChunks(rep.OrphanChunkSeqs)
+		}
+		if pErr != nil {
+			s.engine.LogWarn("INDEX", "清理残留分片提示: "+pErr.Error())
 		}
 	}
 
-	s.engine.Log(fmt.Sprintf("✔ [对账重构] 重构完毕: 补录 %d 项，清理 %d 死条目，抹除 %d 封残留切片邮件！", repairedCount, ghostCount, orphanChunksCount))
+	var inboxUIDs []uint32
+	if len(rep.OrphanInboxUIDs) > 0 && !isInboxFolder(rep.TargetFolder) {
+		inboxUIDs = rep.OrphanInboxUIDs
+	}
+	if (len(rep.OrphanDraftUIDs) > 0 && rep.DraftsFolder != "") || len(inboxUIDs) > 0 {
+		dPurged, iPurged, extErr := s.checker.RepairPurgeExternalResiduals(rep.DraftsFolder, rep.OrphanDraftUIDs, inboxUIDs)
+		orphanDraftsCount = dPurged
+		orphanInboxCount = iPurged
+		if extErr != nil {
+			s.engine.LogWarn("INDEX", "清理外部残留提示: "+extErr.Error())
+		}
+	}
+
+	s.engine.LogInfo("INDEX", fmt.Sprintf("对账修复完成：补录 %d 项，清理失效 %d 项，删除残留分片 %d 封，清理残留草稿 %d 封，清理收件箱残留 %d 封", repairedCount, ghostCount, orphanChunksCount, orphanDraftsCount, orphanInboxCount))
 	writeJSON(w, map[string]interface{}{
-		"status":                "ok",
-		"task_id":               "health_repair",
-		"repaired_count":        repairedCount,
-		"ghost_count":           ghostCount,
+		"status":               "ok",
+		"task_id":              "health_repair",
+		"repaired_count":       repairedCount,
+		"ghost_count":          ghostCount,
 		"orphan_chunks_purged": orphanChunksCount,
-		"scanned_mails":         rep.TotalMailsScanned,
+		"orphan_drafts_purged": orphanDraftsCount,
+		"orphan_inbox_purged":  orphanInboxCount,
+		"scanned_mails":        rep.TotalMailsScanned,
 	})
 }
 
@@ -1591,7 +3073,7 @@ func (s *WebServer) handleTasksPauseAll(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	s.engine.tasksLock.Unlock()
-	s.engine.Log("[传输控制] 用户触发：全部暂停进行中的传输任务")
+	s.engine.LogInfo("TRANSFER", "全部暂停传输任务")
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
@@ -1603,23 +3085,26 @@ func (s *WebServer) handleTasksResumeAll(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	s.engine.tasksLock.Unlock()
-	s.engine.Log("[传输控制] 用户触发：全部继续已暂停的上传任务")
+	s.engine.LogInfo("TRANSFER", "全部恢复已暂停任务")
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
 func (s *WebServer) handleTasksToggle(w http.ResponseWriter, r *http.Request) {
 	taskID := r.URL.Query().Get("task_id")
+	var logMsg string
 	s.engine.tasksLock.Lock()
-	defer s.engine.tasksLock.Unlock()
-
 	if t, ok := s.engine.tasks[taskID]; ok {
 		if t.Status == "running" {
 			t.Status = "paused"
-			s.engine.Log(fmt.Sprintf("[传输控制] 用户暂停了任务: %s", t.FileName))
+			logMsg = fmt.Sprintf("已暂停任务: %s", t.FileName)
 		} else if t.Status == "paused" {
 			t.Status = "running"
-			s.engine.Log(fmt.Sprintf("[传输控制] 用户恢复了任务: %s", t.FileName))
+			logMsg = fmt.Sprintf("已恢复任务: %s", t.FileName)
 		}
+	}
+	s.engine.tasksLock.Unlock()
+	if logMsg != "" {
+		s.engine.LogInfo("TRANSFER", logMsg)
 	}
 	writeJSON(w, map[string]string{"status": "ok"})
 }
@@ -1628,7 +3113,12 @@ func (s *WebServer) handleTasksClearCompleted(w http.ResponseWriter, r *http.Req
 	singleID := r.URL.Query().Get("task_id")
 	if singleID != "" {
 		s.engine.tasksLock.Lock()
-		delete(s.engine.tasks, singleID)
+		if t, ok := s.engine.tasks[singleID]; ok && t != nil {
+			// 仅允许清理已终态任务，禁止清除进行中/已暂停任务以绕过活跃任务保护
+			if t.Status == "completed" || t.Status == "failed" || t.Status == "cancelled" {
+				delete(s.engine.tasks, singleID)
+			}
+		}
 		s.engine.tasksLock.Unlock()
 		writeJSON(w, map[string]string{"status": "ok"})
 		return
@@ -1661,7 +3151,7 @@ func (s *WebServer) handleTasksClearCompleted(w http.ResponseWriter, r *http.Req
 	} else if clearType == "all" || clearType == "all_ended" {
 		logDesc = "所有终态"
 	}
-	s.engine.LogInfo("SYSTEM", fmt.Sprintf("[传输控制] 用户触发：清空%s任务记录", logDesc))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已清空%s任务记录", logDesc))
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
@@ -1731,25 +3221,37 @@ func (s *WebServer) handleDownloadLocal(w http.ResponseWriter, r *http.Request) 
 	s.engine.indexLock.RUnlock()
 
 	if !exists {
-		s.engine.LogError("DOWNLOAD", fmt.Sprintf("❌ 本地下载启动受阻，云端虚拟路径未找到: %s", vPath))
+		s.engine.LogError("DOWNLOAD", fmt.Sprintf("下载路径不存在: %s", vPath))
 		http.Error(w, "文件未找到", 404)
 		return
 	}
 
 	_ = os.MkdirAll(downloadDir, 0755)
-	var destPath string
-	if node.IsDir {
-		destPath = filepath.Join(downloadDir, node.Name+".zip")
+	var destName string
+	if node.IsDir || node.IsZipFolder {
+		destName = ZipDownloadName(node.Name)
 	} else {
-		destPath = filepath.Join(downloadDir, node.Name)
+		destName = sanitizeShareFileName(node.Name)
+	}
+	destPath, pathErr := safeJoinUnderDir(downloadDir, destName)
+	if pathErr != nil {
+		http.Error(w, "非法下载文件名: "+pathErr.Error(), 400)
+		return
 	}
 
-	// 秒级检测：若本地已存在该文件且有 .done 标记，直接标记完成，零等待秒开
-	if fi, err := os.Stat(destPath); err == nil && (node.Size == 0 || fi.Size() == node.Size) {
+	// 秒级检测：若本地已存在该文件且有 .done 标记且体积严格一致，直接标记完成，零等待秒开
+	if fi, err := os.Stat(destPath); err == nil && !fi.IsDir() && fi.Size() == node.Size {
 		if _, doneErr := os.Stat(destPath + ".done"); doneErr == nil {
 			taskID := fmt.Sprintf("task_dl_%d", time.Now().UnixNano())
-			rawChunkSize := RawChunkSizeFromTarget(GlobalConfig.ChunkSizeBytes)
-			totChunks := int((node.Size + rawChunkSize - 1) / rawChunkSize)
+			cSz := node.ChunkSizeBytes
+			if cSz <= 0 {
+				cSz = GetConfigSnapshot().ChunkSizeBytes
+			}
+			rawChunkSize := RawChunkSizeFromTarget(cSz)
+			totChunks := node.TotalChunks
+			if totChunks <= 0 {
+				totChunks = int((node.Size + rawChunkSize - 1) / rawChunkSize)
+			}
 			if totChunks <= 0 {
 				totChunks = 1
 			}
@@ -1776,13 +3278,13 @@ func (s *WebServer) handleDownloadLocal(w http.ResponseWriter, r *http.Request) 
 			s.engine.tasksLock.Lock()
 			s.engine.tasks[taskID] = task
 			s.engine.tasksLock.Unlock()
-			s.engine.LogInfo("DOWNLOAD", fmt.Sprintf("✔ [秒级即开] 本地已存在完整落盘文件，无需重复拉取: %s", destPath))
+			s.engine.LogInfo("DOWNLOAD", fmt.Sprintf("本地文件已存在，跳过下载: %s", destPath))
 			writeJSON(w, map[string]interface{}{"status": "ok", "task_id": taskID, "saved_path": destPath, "file_name": node.Name})
 			return
 		}
 	}
 
-	s.engine.LogInfo("DOWNLOAD", fmt.Sprintf("[本地下载] 启动原生落地解密: %s -> %s", node.Name, destPath))
+	s.engine.LogInfo("DOWNLOAD", fmt.Sprintf("开始下载: %s -> %s", node.Name, destPath))
 
 	prevTaskID := "task_prev_" + node.ID
 	var inheritedChunks []int
@@ -1797,11 +3299,28 @@ func (s *WebServer) handleDownloadLocal(w http.ResponseWriter, r *http.Request) 
 	time.Sleep(100 * time.Millisecond)
 
 	taskID := fmt.Sprintf("task_dl_%d", time.Now().UnixNano())
+	initTotalChunks := node.TotalChunks
+	if initTotalChunks <= 0 {
+		if node.IsDir {
+			initTotalChunks = 1
+		} else {
+			cSz := node.ChunkSizeBytes
+			if cSz <= 0 {
+				cSz = GetConfigSnapshot().ChunkSizeBytes
+			}
+			rawSz := RawChunkSizeFromTarget(cSz)
+			initTotalChunks = int((node.Size + rawSz - 1) / rawSz)
+			if initTotalChunks <= 0 {
+				initTotalChunks = 1
+			}
+		}
+	}
 	task := &TransferTask{
 		TaskID:          taskID,
 		VirtualPath:     vPath,
 		FileName:        node.Name,
 		TotalSize:       node.Size,
+		TotalChunks:     initTotalChunks,
 		Type:            "download",
 		Status:          "running",
 		Stage:           StageDownloading,
@@ -1815,23 +3334,51 @@ func (s *WebServer) handleDownloadLocal(w http.ResponseWriter, r *http.Request) 
 	s.engine.tasksLock.Unlock()
 
 	go func() {
-		s.engine.Log(fmt.Sprintf("[本地直接下载] 启动后台原生流式解密任务: %s -> %s", node.Name, destPath))
+		s.engine.LogInfo("DOWNLOAD", fmt.Sprintf("开始下载: %s -> %s", node.Name, destPath))
 		if node.IsDir {
-			if err := s.engine.DownloadFolderAsZip(node, destPath); err == nil {
-				task.Stage = StageCompleted
-				task.Status = "completed"
-				task.ProgressPct = 100.0
-				s.engine.logTask(task, fmt.Sprintf("✔ 文件夹已成功打包解密保存至本地: %s", destPath))
-			} else {
+			if err := s.engine.DownloadFolderAsZipWithTask(task, node, destPath); err == nil {
+				if s.engine.getTaskStatus(task) != "cancelled" {
+					s.engine.tasksLock.Lock()
+					task.Stage = StageCompleted
+					task.Status = "completed"
+					task.ProgressPct = 100.0
+					task.SpeedMBs = 0
+					s.engine.tasksLock.Unlock()
+					s.engine.logTask(task, fmt.Sprintf("文件夹已保存: %s", destPath))
+				}
+			} else if s.engine.getTaskStatus(task) != "cancelled" {
+				s.engine.tasksLock.Lock()
 				task.Status = "failed"
+				task.Stage = StageFailed
+				task.SpeedMBs = 0
+				task.ActiveChunks = nil
+				task.WritingChunks = nil
+				if len(task.FailedChunks) == 0 {
+					task.FailedChunks = []int{1}
+				}
 				task.Error = err.Error()
-				s.engine.logTask(task, fmt.Sprintf("❌ 文件夹打包本地保存失败: %v", err))
+				s.engine.tasksLock.Unlock()
+				s.engine.logTask(task, fmt.Sprintf("文件夹保存失败: %v", err))
 			}
 		} else {
-			if err := s.engine.DownloadStream(task, node, destPath); err != nil {
+			if err := s.engine.DownloadStream(task, node, destPath); err != nil && s.engine.getTaskStatus(task) != "cancelled" {
+				s.engine.tasksLock.Lock()
 				task.Status = "failed"
+				task.Stage = StageFailed
+				task.SpeedMBs = 0
+				task.ActiveChunks = nil
+				task.WritingChunks = nil
+				task.RetryingChunks = nil
+				if len(task.FailedChunks) == 0 {
+					if task.CurrentChunk > 0 {
+						task.FailedChunks = []int{task.CurrentChunk}
+					} else {
+						task.FailedChunks = []int{1}
+					}
+				}
 				task.Error = err.Error()
-				s.engine.logTask(task, fmt.Sprintf("❌ 文件下载解密失败: %v", err))
+				s.engine.tasksLock.Unlock()
+				s.engine.logTask(task, fmt.Sprintf("下载失败: %v", err))
 			}
 		}
 	}()
@@ -1976,6 +3523,10 @@ func (s *WebServer) handleFolderRename(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "参数解析失败", 400)
 		return
 	}
+	if strings.TrimSpace(req.OldFolder) == "" || strings.TrimSpace(req.NewFolder) == "" {
+		http.Error(w, "原目录名和新目录名不能为空", 400)
+		return
+	}
 	if ToDisplayFolder(req.OldFolder) == "收到的文件" || ToDisplayFolder(req.NewFolder) == "收到的文件" {
 		writeJSON(w, map[string]interface{}{"status": "error", "message": "「收到的文件」为系统分享专属目录，禁止重命名！"})
 		return
@@ -1991,20 +3542,19 @@ func (s *WebServer) handleFolderRename(w http.ResponseWriter, r *http.Request) {
 	configLock.Lock()
 	if GlobalConfig.StorageFolder == oldCanonical {
 		GlobalConfig.StorageFolder = newCanonical
+		SyncActiveAccountProfileLocked()
 		_ = SaveConfigInternal()
-		go func() {
-			if s.engine != nil {
-				configLock.RLock()
-				c := GlobalConfig
-				configLock.RUnlock()
-				_ = s.engine.SaveCloudConfig(c)
-			}
-		}()
 	}
 	configLock.Unlock()
+	if GetConfigSnapshot().StorageFolder == newCanonical {
+		cfgSnap := GetConfigSnapshot()
+		if s.engine != nil {
+			s.engine.ScheduleSaveCloudConfig(cfgSnap, cloudConfigSyncDelay)
+		}
+	}
 
 	s.engine.RenameCachedFolderIndex(oldCanonical, newCanonical)
-	s.engine.Log(fmt.Sprintf("[空间管理] ✔ 空间重命名成功: %s -> %s", ToDisplayFolder(oldCanonical), ToDisplayFolder(newCanonical)))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("空间已重命名: %s -> %s", ToDisplayFolder(oldCanonical), ToDisplayFolder(newCanonical)))
 	writeJSON(w, map[string]interface{}{"status": "ok", "new_folder": ToDisplayFolder(newCanonical)})
 }
 
@@ -2018,6 +3568,10 @@ func (s *WebServer) handleFolderDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targetRaw := strings.TrimSpace(req.Folder)
+	if targetRaw == "" {
+		http.Error(w, "目标空间名称不能为空", 400)
+		return
+	}
 	targetDisplay := ToDisplayFolder(targetRaw)
 	if targetDisplay == "" {
 		targetDisplay = targetRaw
@@ -2074,6 +3628,19 @@ func (s *WebServer) handleFolderDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	fallbackCanonical := ToCanonicalFolder(fallbackDisplay)
 
+	s.accountSwitchMu.Lock()
+	defer s.accountSwitchMu.Unlock()
+
+	if isDeletingCurrentActive {
+		if hasActive, activeCnt := s.engine.HasActiveTransferTasks(); hasActive {
+			writeJSON(w, map[string]interface{}{
+				"status":  "error",
+				"message": fmt.Sprintf("当前有 %d 个进行中或已暂停的传输任务，请先完成或取消后再删除当前活动空间", activeCnt),
+			})
+			return
+		}
+	}
+
 	// 2. 执行云端清空与物理删除 (先定位云端真实路径，释放选中锁后 DELETE)
 	actualMailbox := s.engine.imapClient.FindActualMailboxName(canonicalTarget)
 	if err := s.engine.imapClient.DeleteFolder(actualMailbox); err != nil {
@@ -2085,25 +3652,37 @@ func (s *WebServer) handleFolderDelete(w http.ResponseWriter, r *http.Request) {
 	// 3. 严格执行方式 1 逻辑分流处理：
 	if isDeletingCurrentActive {
 		// 场景 A：删除了当前活动空间 -> 自动跳转至预先锁定的第一个备用非占用空间
+		s.engine.CancelDebounceSync()
 		s.engine.CloseDownloadPool()
+
+		// 先重置内存主索引为空，避免后续加载备用空间失败时将已删除空间的文件误写回备用空间
+		s.engine.indexLock.Lock()
+		s.engine.masterIndex = MasterIndex{
+			Version:      0,
+			NextSeq:      "0000000001",
+			LastUpdated:  time.Now(),
+			Files:        make(map[string]FileNode),
+			ThumbVolumes: make(map[string]ThumbVolumeInfo),
+			ActiveThumb:  "01",
+		}
+		s.engine.indexLock.Unlock()
 
 		configLock.Lock()
 		GlobalConfig.StorageFolder = fallbackCanonical
+		SyncActiveAccountProfileLocked()
 		_ = SaveConfigInternal()
-		go func() {
-			if s.engine != nil {
-				configLock.RLock()
-				c := GlobalConfig
-				configLock.RUnlock()
-				_ = s.engine.SaveCloudConfig(c)
-			}
-		}()
 		configLock.Unlock()
+		if s.engine != nil {
+			s.engine.ScheduleSaveCloudConfig(GetConfigSnapshot(), cloudConfigSyncDelay)
+		}
 
-		_ = s.engine.imapClient.EnsureAndSelectFolder(fallbackCanonical)
-		_, _ = s.engine.InitOrLoadCloudIndex()
+		if selErr := s.engine.imapClient.EnsureAndSelectFolder(fallbackCanonical); selErr != nil {
+			s.engine.LogWarn("SYSTEM", fmt.Sprintf("切换备用空间 [%s] 选区失败: %v", fallbackDisplay, selErr))
+		} else if _, idxErr := s.engine.InitOrLoadCloudIndex(); idxErr != nil {
+			s.engine.LogWarn("SYSTEM", fmt.Sprintf("加载备用空间 [%s] 索引失败: %v", fallbackDisplay, idxErr))
+		}
 
-		s.engine.Log(fmt.Sprintf("[空间管理] ✔ 已彻底删除原活动空间 [%s]，系统已安全自动跳转至首个可用空间: [%s]", targetDisplay, fallbackDisplay))
+		s.engine.LogInfo("SYSTEM", fmt.Sprintf("已删除活动空间 [%s]，切换至 [%s]", targetDisplay, fallbackDisplay))
 		writeJSON(w, map[string]interface{}{
 			"status":         "ok",
 			"switched":       true,
@@ -2115,7 +3694,7 @@ func (s *WebServer) handleFolderDelete(w http.ResponseWriter, r *http.Request) {
 
 	// 场景 B：删除的是闲置非活动空间 -> 保持当前活动空间完好不动！
 	_ = s.engine.imapClient.EnsureAndSelectFolder(currentCanonical)
-	s.engine.Log(fmt.Sprintf("[空间管理] ✔ 成功彻底物理抹除闲置隔离空间: [%s] (当前工作空间 [%s] 保持不变)", targetDisplay, currentActiveDisplay))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已删除空间 [%s]", targetDisplay))
 	writeJSON(w, map[string]interface{}{
 		"status":         "ok",
 		"switched":       false,
@@ -2182,43 +3761,50 @@ func (s *WebServer) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *WebServer) handleWebmailStatus(w http.ResponseWriter, r *http.Request) {
 	sess := GlobalWebmailClient.GetSession()
+	justRestored := false
 	if sess.Sid == "" && s.engine != nil && GlobalWebmailClient.GetInvalidSid() == "" {
 		// 若内存会话未就绪且尚未确认失效，按需主动从云端「收到的文件」尝试静默恢复漫游会话
-		if cloudSid, err := s.engine.LoadCloudSession(); err == nil && cloudSid != "" {
-			GlobalWebmailClient.RestoreSession(cloudSid)
+		cloudSess, err := s.engine.LoadCloudSessionData()
+		if err != nil {
+			s.engine.LogDebug("WEBMAIL", fmt.Sprintf("状态检测恢复云端会话跳过: %v", err))
+		} else if cloudSess != nil && cloudSess.Sid != "" {
+			if GlobalWebmailClient.RestoreSessionData(cloudSess) {
+				justRestored = true
+			}
 			sess = GlobalWebmailClient.GetSession()
 		}
 	}
 
-	isValid := false
-	if sess.Sid != "" && sess.Sid != "getUrlParam" && len(sess.Sid) >= 15 {
-		// 权威探活：直接向腾讯官方目录 CGI 发起探活
-		isValid = GlobalWebmailClient.CheckSidActive(sess.Sid)
-		if isValid {
+	isValid := justRestored
+	if !justRestored && sess.Sid != "" && sess.Sid != "getUrlParam" && len(sess.Sid) >= 15 {
+		// 权威探活：直接向腾讯官方目录 CGI 发起探活，严格区分“明确失效”与“临时网络异常”
+		status, _, _ := GlobalWebmailClient.CheckSidStatus(sess.Sid)
+		if status == SidCheckValid {
+			isValid = true
 			// 双重防串号复核：核实当前 sid 绑定的邮箱是否确实归属于当前网盘账号
 			scannedEmail, _, userErr := GlobalWebmailClient.GetWebmailUserInfo(sess.Sid)
 			if userErr == nil && scannedEmail != "" {
 				targetEmail := strings.ToLower(strings.TrimSpace(GlobalConfig.Email))
 				actualEmail := strings.ToLower(strings.TrimSpace(scannedEmail))
 				if targetEmail != "" && !strings.EqualFold(targetEmail, actualEmail) {
-					GlobalWebmailClient.LogError("❌ [会话串号清除] 检测到当前绑定的 sid 归属于 %s，与当前网盘账号 %s 不一致！已自动清空！", scannedEmail, GlobalConfig.Email)
+					GlobalWebmailClient.LogError("Webmail 账号不匹配 (%s != %s)，已清除会话", scannedEmail, GlobalConfig.Email)
 					GlobalWebmailClient.ClearSession()
 					isValid = false
 				}
 			}
-		} else {
-			// 探活未通过，说明 sid 已失效，清空内存会话并自动清理云端过期凭证
+		} else if status == SidCheckExpired {
+			// 仅当腾讯明确返回未登录/过期时，才清空内存会话并自动清理云端过期凭证
 			GlobalWebmailClient.ClearSession()
 			if s.engine != nil {
 				go s.engine.DeleteCloudSession()
 			}
 		}
-		// 探活未通过时置 isValid=false 并清理云端 [QMD:SESSION]，提示重新扫码
+		// 若为 SidCheckTransient（网络超时/5xx/频控），不清理云端 [QMD:SESSION]，避免误删有效会话
 	}
 	writeJSON(w, map[string]interface{}{
 		"status":     "ok",
 		"is_valid":   isValid,
-		"sid":        sess.Sid,
+		"sid":        maskSidForLog(sess.Sid), // 脱敏返回，防止明文 sid 暴露
 		"expires_at": sess.ExpiresAt,
 	})
 }
@@ -2263,7 +3849,7 @@ func (s *WebServer) handleWebmailQRCheck(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, map[string]interface{}{
 		"status":  "ok",
 		"code":    code,
-		"sid":     sid,
+		"sid":     maskSidForLog(sid),
 		"message": msg,
 	})
 }
@@ -2294,9 +3880,9 @@ func (s *WebServer) handleImapReconnect(w http.ResponseWriter, r *http.Request) 
 		s.engine.imapClient = NewIMAPClient(GlobalConfig.IMAPServer, GlobalConfig.Email, GlobalConfig.IMAPAuthCode)
 		s.engine.imapClient.Logger = s.engine.LogWithLevel
 	}
-	s.engine.LogInfo("IMAP", "🔄 [手动重连] 正在尝试重新连接 IMAP 主长连接...")
+	s.engine.LogInfo("IMAP", "正在重连 IMAP")
 	if err := s.engine.imapClient.Connect(); err != nil {
-		s.engine.LogError("IMAP", fmt.Sprintf("❌ [手动重连失败] 无法连入 IMAP 服务器: %v", err))
+		s.engine.LogError("IMAP", fmt.Sprintf("IMAP 重连失败: %v", err))
 		writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error(), "connected": false})
 		return
 	}
@@ -2305,7 +3891,7 @@ func (s *WebServer) handleImapReconnect(w http.ResponseWriter, r *http.Request) 
 		folder = "QMD_收到的文件"
 	}
 	_ = s.engine.imapClient.EnsureAndSelectFolder(folder)
-	s.engine.LogInfo("IMAP", "✔ [手动重连成功] IMAP 长连接已恢复就绪并完成选区")
+	s.engine.LogInfo("IMAP", "IMAP 重连成功")
 	writeJSON(w, map[string]interface{}{"status": "ok", "connected": true})
 }
 
@@ -2444,7 +4030,7 @@ func (s *WebServer) handleFolderCreate(w http.ResponseWriter, r *http.Request) {
 		ThumbVolumes: make(map[string]ThumbVolumeInfo),
 		ActiveThumb:  "01",
 	})
-	s.engine.Log(fmt.Sprintf("[空间管理] ✔ 成功在云端创建全新隔离存储空间: [%s] (未切换当前空间)", displayFolder))
+	s.engine.LogInfo("SYSTEM", fmt.Sprintf("已新建空间: [%s]", displayFolder))
 	writeJSON(w, map[string]interface{}{
 		"status": "ok",
 		"folder": ToDisplayFolder(canonicalFolder),
@@ -2463,11 +4049,22 @@ func (s *WebServer) handleFolderSwitch(w http.ResponseWriter, r *http.Request) {
 	displayFolder := strings.TrimSpace(req.Folder)
 	canonicalFolder := ToCanonicalFolder(displayFolder)
 
-	// 空间切换前：更新旧空间内存缓存；若此前有正在排队的未落盘防抖同步，在后台完成落盘，绝不阻断当前 0ms 瞬切
+	s.accountSwitchMu.Lock()
+	defer s.accountSwitchMu.Unlock()
+
+	// 空间切换前：更新旧空间内存缓存；若有进行中/暂停传输任务，禁止切换至其他空间防止分片跨空间分裂
 	configLock.RLock()
 	oldFolder := GlobalConfig.StorageFolder
 	configLock.RUnlock()
 	if oldFolder != canonicalFolder {
+		if hasActive, activeCnt := s.engine.HasActiveTransferTasks(); hasActive {
+			writeJSON(w, map[string]interface{}{
+				"status":  "error",
+				"message": fmt.Sprintf("当前有 %d 个进行中或已暂停的传输任务，请先完成或取消后再切换空间", activeCnt),
+			})
+			return
+		}
+
 		s.engine.indexLock.RLock()
 		s.engine.SetCachedFolderIndex(oldFolder, s.engine.masterIndex)
 		oldIdxCopy := cloneMasterIndex(s.engine.masterIndex)
@@ -2480,9 +4077,11 @@ func (s *WebServer) handleFolderSwitch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 1. 若内存已预加载该空间索引且未要求强制刷新，直接 0ms 内存瞬切，IMAP 选区与落盘异步后台同步
+	// 1. 若内存已预加载该空间索引且未要求强制刷新，直接 0ms 内存瞬切，并立即关闭旧目录下载连接池、同步落盘配置
 	if !req.ForceRefresh {
 		if cachedIdx, ok := s.engine.GetCachedFolderIndex(canonicalFolder); ok {
+			s.engine.CloseDownloadPool()
+
 			configLock.Lock()
 			GlobalConfig.StorageFolder = canonicalFolder
 			configLock.Unlock()
@@ -2491,20 +4090,26 @@ func (s *WebServer) handleFolderSwitch(w http.ResponseWriter, r *http.Request) {
 			s.engine.masterIndex = cachedIdx
 			s.engine.indexLock.Unlock()
 
-			go func(targetCanonical string) {
-				configLock.RLock()
-				latest := GlobalConfig.StorageFolder
-				configLock.RUnlock()
-				if latest != targetCanonical {
+			cfgSnap := GetConfigSnapshot()
+			shouldSyncCloudCfg := oldFolder != canonicalFolder && ToDisplayFolder(canonicalFolder) != "收到的文件"
+			expectedEpoch := s.engine.AccountEpoch()
+			go func(targetCanonical string, c Config, syncCloud bool, epoch int64) {
+				if s.engine.AccountEpoch() != epoch || GetConfigSnapshot().StorageFolder != targetCanonical {
 					return
 				}
 				_ = s.engine.imapClient.SelectFolderOnly(targetCanonical)
 				configLock.Lock()
-				_ = SaveConfigInternal()
+				if s.engine.AccountEpoch() == epoch && GlobalConfig.StorageFolder == targetCanonical {
+					SyncActiveAccountProfileLocked()
+					_ = SaveConfigInternal()
+				}
 				configLock.Unlock()
-			}(canonicalFolder)
+				if syncCloud && s.engine != nil && s.engine.AccountEpoch() == epoch {
+					s.engine.ScheduleSaveCloudConfig(c, cloudConfigSyncDelay)
+				}
+			}(canonicalFolder, cfgSnap, shouldSyncCloudCfg, expectedEpoch)
 
-			s.engine.Log(fmt.Sprintf("[空间切换] ⚡ 命中内存缓存瞬切至: [%s] (纳管项目: %d)", displayFolder, len(cachedIdx.Files)))
+			s.engine.LogInfo("INDEX", fmt.Sprintf("切换空间 [%s] (缓存, %d 项)", displayFolder, len(cachedIdx.Files)))
 			writeJSON(w, map[string]interface{}{
 				"status": "ok",
 				"folder": ToDisplayFolder(canonicalFolder),
@@ -2514,7 +4119,7 @@ func (s *WebServer) handleFolderSwitch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. 未命中缓存或强制刷新时，同步选定目录并拉取云端主索引
+	// 2. 未命中缓存或强制刷新时，同步选定目录并拉取云端主索引（加载失败立即回滚，绝不留旧空间索引指向新空间）
 	if err := s.engine.imapClient.SelectFolderOnly(canonicalFolder); err != nil {
 		writeJSON(w, map[string]interface{}{
 			"status":  "error",
@@ -2523,25 +4128,45 @@ func (s *WebServer) handleFolderSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. 尚未缓存或强制刷新时，重置辅助连接池并从云端拉取最新主索引
+	s.engine.indexLock.RLock()
+	prevIdxSnapshot := cloneMasterIndex(s.engine.masterIndex)
+	s.engine.indexLock.RUnlock()
+
 	s.engine.CloseDownloadPool()
 
 	configLock.Lock()
 	GlobalConfig.StorageFolder = canonicalFolder
-	_ = SaveConfigInternal()
-	go func() {
-		if s.engine != nil {
-			configLock.RLock()
-			c := GlobalConfig
-			configLock.RUnlock()
-			_ = s.engine.SaveCloudConfig(c)
-		}
-	}()
 	configLock.Unlock()
 
-	_, _ = s.engine.InitOrLoadCloudIndex()
+	if _, loadErr := s.engine.InitOrLoadCloudIndex(); loadErr != nil {
+		// 回滚活动空间与内存主索引，防止后续操作将旧空间索引覆盖写入目标空间
+		configLock.Lock()
+		GlobalConfig.StorageFolder = oldFolder
+		configLock.Unlock()
 
-	s.engine.Log(fmt.Sprintf("[空间切换] ✔ 已从云端同步并切换至隔离空间: [%s]", displayFolder))
+		s.engine.indexLock.Lock()
+		s.engine.masterIndex = prevIdxSnapshot
+		s.engine.indexLock.Unlock()
+
+		if oldFolder != "" {
+			_ = s.engine.imapClient.SelectFolderOnly(oldFolder)
+		}
+		writeJSON(w, map[string]interface{}{
+			"status":  "error",
+			"message": fmt.Sprintf("加载目标空间 [%s] 主索引失败，已保持原空间不变: %v", displayFolder, loadErr),
+		})
+		return
+	}
+
+	configLock.Lock()
+	SyncActiveAccountProfileLocked()
+	_ = SaveConfigInternal()
+	configLock.Unlock()
+	if oldFolder != canonicalFolder && ToDisplayFolder(canonicalFolder) != "收到的文件" && s.engine != nil {
+		s.engine.ScheduleSaveCloudConfig(GetConfigSnapshot(), cloudConfigSyncDelay)
+	}
+
+	s.engine.LogInfo("INDEX", fmt.Sprintf("已切换至空间 [%s]", displayFolder))
 	writeJSON(w, map[string]interface{}{
 		"status": "ok",
 		"folder": ToDisplayFolder(canonicalFolder),
@@ -2585,8 +4210,9 @@ func (s *WebServer) handleFolderSubdirs(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 临时客户端连接
-	tempClient := NewIMAPClient(GlobalConfig.IMAPServer, GlobalConfig.Email, GlobalConfig.IMAPAuthCode)
+	// 临时客户端连接（严格只读，使用 SelectFolderOnly 绝不自动 CREATE 远端目录）
+	cfgSnap := GetConfigSnapshot()
+	tempClient := NewIMAPClient(cfgSnap.IMAPServer, cfgSnap.Email, cfgSnap.IMAPAuthCode)
 	if err := tempClient.Connect(); err != nil {
 		writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
 		return
@@ -2595,7 +4221,7 @@ func (s *WebServer) handleFolderSubdirs(w http.ResponseWriter, r *http.Request) 
 
 	// 准确定位目标隔离空间的真实云端名称 (自动兼容 其他文件夹/QMD_xxx)
 	actualBox := tempClient.FindActualMailboxName(folder)
-	if err := tempClient.EnsureAndSelectFolder(actualBox); err != nil {
+	if err := tempClient.SelectFolderOnly(actualBox); err != nil {
 		writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
 		return
 	}
@@ -2674,100 +4300,32 @@ func (s *WebServer) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 		cacheHeader = "public, max-age=86400"
 	}
 
-	// 1. 负向缓存速断 (0ms 瞬时阻断，严防无图文件重复发起漫长云端请求)
-	if s.engine.HasNoThumb(node.SHA256) {
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		http.Error(w, "未找到缩略图数据", 404)
-		return
-	}
-
-	// 2. 正向缓存命中
-	if cachedBytes, ok := s.engine.GetCachedThumb(node.SHA256); ok && len(cachedBytes) > 0 {
-		w.Header().Set("Content-Type", "image/webp")
+	res := s.engine.FetchThumbnailForNode(&node)
+	if res.StatusCode == http.StatusOK && len(res.Data) > 0 {
+		ct, ok := detectAllowedRasterImageMIME(res.Data)
+		if !ok {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.Error(w, "缩略图格式不受支持", http.StatusUnsupportedMediaType)
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("Cache-Control", cacheHeader)
-		_, _ = w.Write(cachedBytes)
+		_, _ = w.Write(res.Data)
 		return
 	}
 
-	if s.engine.imapClient == nil || !s.engine.imapClient.connected {
-		http.Error(w, "云端连接未就绪", 503)
-		return
-	}
-
-	// 确定目标云端隔离目录（防止并发缩略图请求或后台收件扫描切走选区）
-	configLock.RLock()
-	curStorageFolder := GlobalConfig.StorageFolder
-	configLock.RUnlock()
-	targetBox := curStorageFolder
-	if node.IsSharedIn || node.ShareID != "" {
-		targetBox = s.engine.imapClient.FindActualMailboxName("收到的文件")
-		if targetBox == "" {
-			targetBox = "QMD_收到的文件"
-		}
-	}
-
-	if targetBox != "" {
-		_ = s.engine.imapClient.EnsureAndSelectFolder(targetBox)
-	}
-
-	s.engine.LogDebug("THUMB", fmt.Sprintf("🔍 [%s] 本地未命中缓存，正在从云端邮件拉取缩略图部件...", node.Name))
-
-	headers, err := s.engine.imapClient.FetchAllHeadersFast()
-	if err != nil {
-		s.engine.LogWarn("THUMB", fmt.Sprintf("⚠️ [%s] 读取邮件列表失败: %v", node.Name, err))
-		http.Error(w, "读取邮件列表失败", 500)
-		return
-	}
-	seqs := s.engine.LocateChunkSeqsForNode(&node, headers)
-	if len(seqs) == 0 {
-		s.engine.LogWarn("THUMB", fmt.Sprintf("⚠️ [%s] 未在目录 [%s] 定位到分片邮件，已记录无图并降级展示默认图标", node.Name, targetBox))
-		s.engine.MarkNoThumb(node.SHA256)
+	if res.NotFound {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
-		http.Error(w, "未找到分片邮件", 404)
-		return
 	}
-
-	// 依次尝试拉取 Part 1 / 1.2 / 1.1 正文数据 (每次拉取前确保选区仍在 targetBox，防止后台扫描 INBOX 抢占选区)
-	var encThumb []byte
-	for _, partID := range []string{"1", "1.2", "1.1"} {
-		if targetBox != "" {
-			_ = s.engine.imapClient.EnsureAndSelectFolder(targetBox)
-		}
-		partBytes, err := s.engine.imapClient.FetchMessagePart(seqs[0], partID)
-		if err == nil && len(partBytes) > 0 {
-			encThumb = s.engine.ExtractThumbnailData(partBytes)
-			if len(encThumb) > 0 {
-				break
-			}
-		}
+	status := res.StatusCode
+	if status == 0 {
+		status = http.StatusNotFound
 	}
-	if len(encThumb) == 0 {
-		s.engine.LogInfo("THUMB", fmt.Sprintf("ℹ [%s] 云端邮件未附带缩略图，已记录无图并优雅降级展示默认图标", node.Name))
-		s.engine.MarkNoThumb(node.SHA256)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		http.Error(w, "未找到缩略图数据", 404)
-		return
+	msg := res.ErrMsg
+	if msg == "" {
+		msg = "未找到缩略图数据"
 	}
-
-	keys := s.engine.ResolveDecryptionKeys(&node)
-	var thumbPlain []byte
-	for _, k := range keys {
-		if p, dErr := s.engine.DecryptThumbnail(encThumb, k); dErr == nil && len(p) > 0 {
-			thumbPlain = p
-			break
-		}
-	}
-	if len(thumbPlain) == 0 {
-		s.engine.LogInfo("THUMB", fmt.Sprintf("ℹ [%s] 缩略图密文未能解密或格式不匹配，已记录无图并优雅降级展示默认图标", node.Name))
-		s.engine.MarkNoThumb(node.SHA256)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		http.Error(w, "未找到有效缩略图", 404)
-		return
-	}
-
-	s.engine.SaveCachedThumb(node.SHA256, thumbPlain)
-	s.engine.LogInfo("THUMB", fmt.Sprintf("✔ [%s] 云端缩略图拉取并解密成功 (%d 字节)", node.Name, len(thumbPlain)))
-	w.Header().Set("Content-Type", "image/webp")
-	w.Header().Set("Cache-Control", cacheHeader)
-	_, _ = w.Write(thumbPlain)
+	http.Error(w, msg, status)
 }

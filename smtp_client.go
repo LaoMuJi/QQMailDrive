@@ -57,14 +57,48 @@ func (c *SMTPClient) connectAndAuth() (*smtp.Client, net.Conn, error) {
 //   - 第 3 轮：465 (SSL)
 //   - 第 4 轮：587 (STARTTLS)
 //   - 第 5 轮：465 (SSL)
+// UpdateCredentials 线程安全更新 SMTP 服务器与账号授权码
+func (c *SMTPClient) UpdateCredentials(server, email, authCode string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if server != "" {
+		c.server = server
+	}
+	c.email = email
+	c.authCode = authCode
+}
+
+func sanitizeSMTPHeader(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}
+
+func wrapBase6476(raw []byte) string {
+	var buf bytes.Buffer
+	lw := newLineWrappingWriter(&buf, 76)
+	enc := base64.NewEncoder(base64.StdEncoding, lw)
+	_, _ = enc.Write(raw)
+	_ = enc.Close()
+	return buf.String()
+}
+
 func (c *SMTPClient) connectAndAuthWithAttempt(attempt int) (*smtp.Client, net.Conn, error) {
+	configLock.RLock()
+	cfgEmail := GlobalConfig.Email
+	cfgCode := GlobalConfig.IMAPAuthCode
+	configLock.RUnlock()
+
 	cleanEmail := strings.TrimSpace(c.email)
 	if cleanEmail == "" {
-		cleanEmail = strings.TrimSpace(GlobalConfig.Email)
+		cleanEmail = strings.TrimSpace(cfgEmail)
 	}
 	rawCode := strings.TrimSpace(c.authCode)
 	if rawCode == "" {
-		rawCode = strings.TrimSpace(GlobalConfig.IMAPAuthCode)
+		rawCode = strings.TrimSpace(cfgCode)
 	}
 	cleanCode := strings.ReplaceAll(strings.ReplaceAll(rawCode, " ", ""), "	", "")
 	lowerCode := strings.ToLower(cleanCode)
@@ -83,10 +117,15 @@ func (c *SMTPClient) connectAndAuthWithAttempt(attempt int) (*smtp.Client, net.C
 	}
 
 	dial465 := func() (*smtp.Client, net.Conn, error) {
-		conn, err := tls.Dial("tcp", net.JoinHostPort(host, "465"), tlsConfig)
+		dialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+			Config:    tlsConfig,
+		}
+		conn, err := dialer.Dial("tcp", net.JoinHostPort(host, "465"))
 		if err != nil {
 			return nil, nil, err
 		}
+		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 		client, err := smtp.NewClient(conn, host)
 		if err != nil {
 			conn.Close()
@@ -100,16 +139,19 @@ func (c *SMTPClient) connectAndAuthWithAttempt(attempt int) (*smtp.Client, net.C
 		if err != nil {
 			return nil, nil, err
 		}
+		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 		client, err := smtp.NewClient(conn, host)
 		if err != nil {
 			conn.Close()
 			return nil, nil, err
 		}
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(tlsConfig); err != nil {
-				client.Close()
-				return nil, nil, err
-			}
+		if ok, _ := client.Extension("STARTTLS"); !ok {
+			client.Close()
+			return nil, nil, fmt.Errorf("SMTP 587 端口未提供 STARTTLS，拒绝明文发送凭证")
+		}
+		if err := client.StartTLS(tlsConfig); err != nil {
+			client.Close()
+			return nil, nil, err
 		}
 		return client, conn, nil
 	}
@@ -143,7 +185,7 @@ func (c *SMTPClient) connectAndAuthWithAttempt(attempt int) (*smtp.Client, net.C
 	}
 	d := dialers[chosenIdx]
 
-	c.log(LogLevelInfo, fmt.Sprintf("正在与 SMTP 服务器建立连接: %s:%s (账号: %s, 轮次: %d/5)...", host, d.portName, cleanEmail, attempt))
+	c.log(LogLevelDebug, fmt.Sprintf("连接 SMTP %s:%s (第 %d/5 次)", host, d.portName, attempt))
 	var lastErr error
 	for _, strat := range strategies {
 		client, conn, dErr := d.fn()
@@ -162,17 +204,17 @@ func (c *SMTPClient) connectAndAuthWithAttempt(attempt int) (*smtp.Client, net.C
 
 		aErr := client.Auth(auth)
 		if aErr == nil {
-			c.log(LogLevelInfo, fmt.Sprintf("✔ SMTP 认证成功！已通过 %s [%s 端口] 鉴权！", strat.name, d.portName))
+			c.log(LogLevelInfo, fmt.Sprintf("SMTP 认证成功 (%s/%s)", strat.name, d.portName))
 			return client, conn, nil
 		}
 
 		lastErr = aErr
-		c.log(LogLevelInfo, fmt.Sprintf("ℹ️ 尝试 %s [%s] 提示: %v", strat.name, d.portName, aErr))
+		c.log(LogLevelDebug, fmt.Sprintf("SMTP %s/%s 认证未通过: %v", strat.name, d.portName, aErr))
 		client.Quit()
 		conn.Close()
 	}
 
-	c.log(LogLevelError, fmt.Sprintf("❌ SMTP [%s 端口] 鉴权失败: %v", d.portName, lastErr))
+	c.log(LogLevelError, fmt.Sprintf("SMTP [%s] 鉴权失败: %v", d.portName, lastErr))
 	return nil, nil, fmt.Errorf("SMTP [%s 端口] 登录失败，请核对 16 位授权码: %w", d.portName, lastErr)
 }
 
@@ -186,21 +228,34 @@ func (c *SMTPClient) SendStreamMessageWithProgress(toEmail, subject, metaBase64,
 		client, conn, err := c.connectAndAuthWithAttempt(attempt)
 		if err != nil {
 			lastErr = err
-			c.log(LogLevelWarn, fmt.Sprintf("SMTP 连接鉴权异常 (%v)，等待 100ms 后执行第 %d/5 次轮换端口重试...", err, attempt))
+			c.log(LogLevelWarn, fmt.Sprintf("SMTP 鉴权异常(%v)，重试 %d/5", err, attempt))
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 
 		sendErr := func() error {
-			defer conn.Close()
-			defer client.Quit()
+			aborted := false
+			defer func() {
+				if !aborted {
+					_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+					_ = client.Quit()
+				}
+				_ = conn.Close()
+			}()
 
-			cleanFrom := strings.Trim(strings.TrimSpace(c.email), "<>")
+			configLock.RLock()
+			cfgEmail := GlobalConfig.Email
+			configLock.RUnlock()
+
+			cleanFrom := sanitizeSMTPHeader(strings.Trim(strings.TrimSpace(c.email), "<>"))
 			if cleanFrom == "" {
-				cleanFrom = strings.Trim(strings.TrimSpace(GlobalConfig.Email), "<>")
+				cleanFrom = sanitizeSMTPHeader(strings.Trim(strings.TrimSpace(cfgEmail), "<>"))
 			}
-			cleanTo := strings.Trim(strings.TrimSpace(toEmail), "<>")
+			cleanTo := sanitizeSMTPHeader(strings.Trim(strings.TrimSpace(toEmail), "<>"))
+			cleanSubj := sanitizeSMTPHeader(subject)
+			cleanSeqName := sanitizeSMTPHeader(strings.ReplaceAll(seqFileName, "\"", "_"))
 
+			_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 			if err := c.sendMailFrom(client, cleanFrom); err != nil {
 				return fmt.Errorf("MAIL FROM 失败: %w", err)
 			}
@@ -212,35 +267,36 @@ func (c *SMTPClient) SendStreamMessageWithProgress(toEmail, subject, metaBase64,
 			if err != nil {
 				return fmt.Errorf("DATA 握手失败: %w", err)
 			}
-			defer w.Close()
 
 			boundary := fmt.Sprintf("----_QMD_Share_%d", time.Now().UnixNano())
 			var hdrBuf bytes.Buffer
-			hdrBuf.WriteString("From: " + c.email + "\r\n")
-			hdrBuf.WriteString("To: " + toEmail + "\r\n")
-			hdrBuf.WriteString("Subject: " + subject + "\r\n")
+			hdrBuf.WriteString("From: " + cleanFrom + "\r\n")
+			hdrBuf.WriteString("To: " + cleanTo + "\r\n")
+			hdrBuf.WriteString("Subject: " + cleanSubj + "\r\n")
 			hdrBuf.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
 			if metaBase64 != "" {
-				hdrBuf.WriteString(foldHeaderLine("X-Drive-Meta", metaBase64))
+				hdrBuf.WriteString(foldHeaderLine("X-Drive-Meta", sanitizeSMTPHeader(metaBase64)))
 			}
 			hdrBuf.WriteString("MIME-Version: 1.0\r\n")
 			hdrBuf.WriteString("Content-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n")
 
-			// Part 1: 邮件正文 (若包含缩略图，写入 Part 1)
+			// Part 1: 邮件正文 (若包含缩略图，写入 Part 1，严格按 76 字符折行)
 			if len(thumbBody) > 0 {
 				hdrBuf.WriteString("--" + boundary + "\r\n")
 				hdrBuf.WriteString("Content-Type: text/plain; charset=\"utf-8\"\r\n")
 				hdrBuf.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
-				hdrBuf.WriteString(base64.StdEncoding.EncodeToString(thumbBody) + "\r\n")
+				hdrBuf.WriteString(wrapBase6476(thumbBody) + "\r\n")
 			}
 
 			// Part 2: 附件切片
 			hdrBuf.WriteString("--" + boundary + "\r\n")
-			hdrBuf.WriteString("Content-Type: application/octet-stream; name=\"" + seqFileName + "\"\r\n")
-			hdrBuf.WriteString("Content-Disposition: attachment; filename=\"" + seqFileName + "\"\r\n")
+			hdrBuf.WriteString("Content-Type: application/octet-stream; name=\"" + cleanSeqName + "\"\r\n")
+			hdrBuf.WriteString("Content-Disposition: attachment; filename=\"" + cleanSeqName + "\"\r\n")
 			hdrBuf.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
 
+			_ = conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
 			if _, err := w.Write(hdrBuf.Bytes()); err != nil {
+				aborted = true
 				return fmt.Errorf("写入报头失败: %w", err)
 			}
 
@@ -252,12 +308,14 @@ func (c *SMTPClient) SendStreamMessageWithProgress(toEmail, subject, metaBase64,
 			cancelled := false
 
 			for written < totalLen {
+				_ = conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
 				toWrite := bufSize
 				if totalLen-written < toWrite {
 					toWrite = totalLen - written
 				}
 				n, wErr := b64Enc.Write(fileData[written : written+toWrite])
 				if wErr != nil {
+					aborted = true
 					return fmt.Errorf("流式发送附件失败: %w", wErr)
 				}
 				written += n
@@ -271,26 +329,39 @@ func (c *SMTPClient) SendStreamMessageWithProgress(toEmail, subject, metaBase64,
 			}
 
 			if cancelled {
-				c.log(LogLevelInfo, "✔ 发送任务已被用户主动取消")
+				// 直接中止连接，严禁调用 w.Close() 发送 "\r\n.\r\n" 提交残缺邮件
+				aborted = true
+				c.log(LogLevelInfo, "发送已取消")
 				return fmt.Errorf("发信任务已取消")
 			}
 
+			_ = conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
 			if err := b64Enc.Close(); err != nil {
+				aborted = true
 				return err
 			}
 
 			if lw.lineLen > 0 {
 				if _, err := w.Write([]byte("\r\n")); err != nil {
+					aborted = true
 					return err
 				}
 			}
 
 			footer := "--" + boundary + "--\r\n"
 			if _, err := w.Write([]byte(footer)); err != nil {
+				aborted = true
 				return err
 			}
 
-			c.log(LogLevelInfo, fmt.Sprintf("✔ 邮件成功推送至 %s (主题: %s)", toEmail, subject))
+			// 显式检查 w.Close() 返回值，确保服务器确认 250 OK 才算发送成功
+			_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+			if err := w.Close(); err != nil {
+				aborted = true
+				return fmt.Errorf("DATA 提交确认失败: %w", err)
+			}
+
+			c.log(LogLevelInfo, fmt.Sprintf("邮件已发送至 %s (%s)", cleanTo, cleanSubj))
 			return nil
 		}()
 
@@ -303,7 +374,7 @@ func (c *SMTPClient) SendStreamMessageWithProgress(toEmail, subject, metaBase64,
 
 		lastErr = sendErr
 		if attempt < 5 {
-			c.log(LogLevelWarn, fmt.Sprintf("SMTP 发送遇到异常 (%v)，等待 100ms 后执行第 %d/5 次轮换端口重试...", sendErr, attempt))
+			c.log(LogLevelWarn, fmt.Sprintf("SMTP 发送异常(%v)，重试 %d/5", sendErr, attempt))
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
@@ -321,21 +392,33 @@ func (c *SMTPClient) SendManifestMessage(toEmail, subject, manifestJSON string) 
 		client, conn, err := c.connectAndAuthWithAttempt(attempt)
 		if err != nil {
 			lastErr = err
-			c.log(LogLevelWarn, fmt.Sprintf("SMTP 提货单连接鉴权异常 (%v)，等待 100ms 后执行第 %d/5 次轮换端口重试...", err, attempt))
+			c.log(LogLevelWarn, fmt.Sprintf("SMTP 清单鉴权异常(%v)，重试 %d/5", err, attempt))
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 
 		sendErr := func() error {
-			defer conn.Close()
-			defer client.Quit()
+			aborted := false
+			defer func() {
+				if !aborted {
+					_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+					_ = client.Quit()
+				}
+				_ = conn.Close()
+			}()
 
-			cleanFrom := strings.Trim(strings.TrimSpace(c.email), "<>")
+			configLock.RLock()
+			cfgEmail := GlobalConfig.Email
+			configLock.RUnlock()
+
+			cleanFrom := sanitizeSMTPHeader(strings.Trim(strings.TrimSpace(c.email), "<>"))
 			if cleanFrom == "" {
-				cleanFrom = strings.Trim(strings.TrimSpace(GlobalConfig.Email), "<>")
+				cleanFrom = sanitizeSMTPHeader(strings.Trim(strings.TrimSpace(cfgEmail), "<>"))
 			}
-			cleanTo := strings.Trim(strings.TrimSpace(toEmail), "<>")
+			cleanTo := sanitizeSMTPHeader(strings.Trim(strings.TrimSpace(toEmail), "<>"))
+			cleanSubj := sanitizeSMTPHeader(subject)
 
+			_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 			if err := c.sendMailFrom(client, cleanFrom); err != nil {
 				return fmt.Errorf("MAIL FROM 失败: %w", err)
 			}
@@ -347,13 +430,12 @@ func (c *SMTPClient) SendManifestMessage(toEmail, subject, manifestJSON string) 
 			if err != nil {
 				return fmt.Errorf("DATA 握手失败: %w", err)
 			}
-			defer w.Close()
 
 			manifestB64 := base64.StdEncoding.EncodeToString([]byte(manifestJSON))
 			var msgBuf bytes.Buffer
 			msgBuf.WriteString("From: " + cleanFrom + "\r\n")
 			msgBuf.WriteString("To: " + cleanTo + "\r\n")
-			msgBuf.WriteString("Subject: " + subject + "\r\n")
+			msgBuf.WriteString("Subject: " + cleanSubj + "\r\n")
 			msgBuf.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
 			msgBuf.WriteString("Message-ID: <" + fmt.Sprintf("qmd.%d@qq.com", time.Now().UnixNano()) + ">\r\n")
 			msgBuf.WriteString(foldHeaderLine("X-Drive-Meta", manifestB64))
@@ -368,11 +450,17 @@ func (c *SMTPClient) SendManifestMessage(toEmail, subject, manifestJSON string) 
 			}
 			msgBuf.WriteString("\r\n")
 
+			_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 			if _, err := io.Copy(w, &msgBuf); err != nil {
+				aborted = true
 				return err
 			}
+			if err := w.Close(); err != nil {
+				aborted = true
+				return fmt.Errorf("提货单 DATA 提交确认失败: %w", err)
+			}
 
-			c.log(LogLevelInfo, fmt.Sprintf("✔ 分享清单凭证邮件已通过 SMTP 协议成功送达 %s", cleanTo))
+			c.log(LogLevelInfo, fmt.Sprintf("分享清单已发送至 %s", cleanTo))
 			return nil
 		}()
 
@@ -381,7 +469,7 @@ func (c *SMTPClient) SendManifestMessage(toEmail, subject, manifestJSON string) 
 		}
 		lastErr = sendErr
 		if attempt < 5 {
-			c.log(LogLevelWarn, fmt.Sprintf("SMTP 提货单发送遇到异常 (%v)，等待 100ms 后执行第 %d/5 次轮换端口重试...", sendErr, attempt))
+			c.log(LogLevelWarn, fmt.Sprintf("SMTP 清单发送异常(%v)，重试 %d/5", sendErr, attempt))
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
@@ -446,6 +534,9 @@ func LoginAuth(username, password string) smtp.Auth {
 }
 
 func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if server == nil || !server.TLS {
+		return "", nil, fmt.Errorf("拒绝在未加密连接上执行 SMTP LOGIN 认证")
+	}
 	a.step = 0
 	return "LOGIN", nil, nil
 }

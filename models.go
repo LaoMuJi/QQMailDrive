@@ -7,7 +7,6 @@ type StorageType string
 
 const (
 	StorageTypeChunked StorageType = "chunked" // 大文件独立切片
-	StorageTypeBundled StorageType = "bundled" // 小文件聚合包
 	StorageTypeDir     StorageType = "dir"     // 纯虚拟文件夹节点（零邮件成本）
 )
 
@@ -47,7 +46,7 @@ type LogEntry struct {
 	Timestamp time.Time `json:"timestamp"`
 	TimeStr   string    `json:"time_str"`          // 格式化时间 "15:04:05"
 	Level     LogLevel  `json:"level"`             // DEBUG / INFO / WARN / ERROR
-	Module    string    `json:"module"`            // "IMAP" / "SMTP" / "TRANSFER" / "PREVIEW" / "INDEX" / "SHARE" / "COMPACT" / "SYSTEM"
+	Module    string    `json:"module"`            // "IMAP" / "SMTP" / "TRANSFER" / "PREVIEW" / "INDEX" / "SHARE" / "SYSTEM"
 	Message   string    `json:"message"`           // 纯净消息体
 	TaskID    string    `json:"task_id,omitempty"` // 关联的传输任务 ID (可选)
 }
@@ -71,14 +70,12 @@ type FileNode struct {
 	Size        int64       `json:"size"`         // 总字节大小
 	ModTime     time.Time   `json:"mod_time"`     // 修改时间 / 接收时间
 	SHA256      string      `json:"sha256"`       // 全文件最终 SHA-256 校验码
-	StorageType StorageType `json:"storage_type"` // chunked / bundled / dir
+	StorageType StorageType `json:"storage_type"` // chunked / dir
 
 	// 大文件切片专属
-	Chunks []ChunkInfo `json:"chunks,omitempty"`
-
-	// 小文件合包专属
-	BundleSeq string `json:"bundle_seq,omitempty"` // 所属合包的10位序列号
-	InnerPath string `json:"inner_path,omitempty"` // 在合包内的相对提取路径
+	Chunks         []ChunkInfo `json:"chunks,omitempty"`
+	ChunkSizeBytes int64       `json:"chunk_size_bytes,omitempty"` // 上传时使用的分片封包目标字节数，防止修改设置后错位下载
+	TotalChunks    int         `json:"total_chunks,omitempty"`     // 上传时的总分片数
 
 	// 动态独立信封加密密钥 (Base64编码，32字节真随机AES-256密钥)
 	CipherKeyBase64 string `json:"cipher_key_base64,omitempty"`
@@ -97,6 +94,23 @@ type FileNode struct {
 
 	// 文件夹统计专属
 	DirectCount int `json:"direct_count,omitempty"` // 文件夹内部直接包含的文件/文件夹数量
+
+	// ZIP 压缩文件夹专属（底层复用 chunked 单文件切片，Web 端展示为带 zip 小尾巴的只读文件夹）
+	IsZipFolder bool `json:"is_zip_folder,omitempty"`
+}
+
+// ZipEntryInfo ZIP 文件夹内部条目元数据（按需从末尾切片解析并本地缓存）
+type ZipEntryInfo struct {
+	Path           string    `json:"path"`            // 规范化相对路径，如 "docs/readme.md"
+	Name           string    `json:"name"`            // 条目文件名
+	Parent         string    `json:"parent"`          // 内部父目录相对路径，顶层为 ""
+	IsDir          bool      `json:"is_dir"`          // 是否目录
+	Size           int64     `json:"size"`            // 原始大小（字节）
+	CompressedSize int64     `json:"compressed_size"` // ZIP 内存储/压缩后大小（字节）
+	Method         uint16    `json:"method"`          // 0=Store, 8=Deflate
+	ModTime        time.Time `json:"mod_time"`        // 修改时间
+	DataOffset     int64     `json:"data_offset"`     // 数据区在 ZIP 中的绝对偏移量
+	CRC32          uint32    `json:"crc32,omitempty"`
 }
 
 // ThumbVolumeInfo 缩略图分卷信息
@@ -118,16 +132,26 @@ func (n *FileNode) EnsureChunks(chunkSize int64) []ChunkInfo {
 	if n.IsDir || n.Size <= 0 {
 		return nil
 	}
-	rawChunkSize := RawChunkSizeFromTarget(chunkSize)
-	totalChunks := int((n.Size + rawChunkSize - 1) / rawChunkSize)
-	if totalChunks == 0 {
+	effectiveChunkSize := chunkSize
+	if n.ChunkSizeBytes > 0 {
+		effectiveChunkSize = n.ChunkSizeBytes
+	}
+	rawChunkSize := RawChunkSizeFromTarget(effectiveChunkSize)
+	totalChunks := n.TotalChunks
+	if totalChunks <= 0 {
+		totalChunks = int((n.Size + rawChunkSize - 1) / rawChunkSize)
+	}
+	if totalChunks <= 0 {
 		totalChunks = 1
 	}
 	chunks := make([]ChunkInfo, 0, totalChunks)
 	for i := 1; i <= totalChunks; i++ {
 		curSize := rawChunkSize
 		if i == totalChunks {
-			curSize = n.Size - int64(i-1)*rawChunkSize
+			rem := n.Size - int64(i-1)*rawChunkSize
+			if rem > 0 {
+				curSize = rem
+			}
 		}
 		chunks = append(chunks, ChunkInfo{
 			PartIndex: i,
@@ -187,6 +211,7 @@ type TransferTask struct {
 	ActiveChunks    []int     `json:"active_chunks,omitempty"`    // 进行中分片
 	RetryingChunks  []int     `json:"retrying_chunks,omitempty"`  // 重试避让中分片
 	WritingChunks   []int     `json:"writing_chunks,omitempty"`   // 解密落盘中分片
+	FailedChunks    []int     `json:"failed_chunks,omitempty"`    // 失败分片
 	SpeedMBs        float64   `json:"speed_mbs"`
 	ElapsedSec      float64   `json:"elapsed_sec"`
 	RemainSec       float64   `json:"remain_sec"`
@@ -218,7 +243,11 @@ type ShareFileItem struct {
 	FileID          string           `json:"file_id,omitempty"`
 	Size            int64            `json:"size"`
 	SHA256          string           `json:"sha256"`
-	CipherKeyBase64 string `json:"cipher_key_base64,omitempty"` // 专属信封密钥
+	CipherKeyBase64 string           `json:"cipher_key_base64,omitempty"` // 专属信封密钥
+	ChunkSizeBytes  int64            `json:"chunk_size_bytes,omitempty"`  // 发送方分片封包目标字节数
+	TotalChunks     int              `json:"total_chunks,omitempty"`      // 发送方该文件总分片数
+	IsZipFolder     bool             `json:"is_zip_folder,omitempty"`     // 是否为 ZIP 压缩文件夹节点
+	DirectCount     int              `json:"direct_count,omitempty"`      // ZIP 压缩文件夹内部文件数
 	Chunks          []ShareChunkItem `json:"chunks"`
 	ThumbBase64     string           `json:"thumb_base64,omitempty"`
 }
@@ -239,7 +268,14 @@ type HealthCheckReport struct {
 	MasterIndexVer    int64      `json:"master_index_ver"`
 	OrphanFiles       []FileNode `json:"orphan_files"`
 	OrphanChunksCount int        `json:"orphan_chunks_count"`
-	OrphanChunkSeqs   []uint32   `json:"orphan_chunk_seqs,omitempty"` // 云端残留无主切片邮件序列号
+	OrphanChunkSeqs   []uint32   `json:"orphan_chunk_seqs,omitempty"` // 兼容旧前端字段（不再直接用于延迟物理删除）
+	OrphanChunkUIDs   []uint32   `json:"orphan_chunk_uids,omitempty"` // 云端残留无主切片不可变 IMAP UID
+	DraftsFolder      string     `json:"drafts_folder,omitempty"`     // 扫描到的云端草稿箱真实目录名
+	OrphanDraftsCount int        `json:"orphan_drafts_count"`         // 草稿箱中残留的 QMD 系统草稿数
+	OrphanDraftUIDs   []uint32   `json:"orphan_draft_uids,omitempty"` // 草稿箱残留系统草稿不可变 IMAP UID
+	OrphanInboxCount  int        `json:"orphan_inbox_count"`          // 收件箱中残留的迟到/孤儿 QMD 数据分片数
+	OrphanInboxUIDs   []uint32   `json:"orphan_inbox_uids,omitempty"` // 收件箱残留数据分片不可变 IMAP UID
+	TargetFolder      string     `json:"target_folder,omitempty"`     // 扫描时绑定的目标邮箱目录
 	IncompleteFiles   []string   `json:"incomplete_files"`
 	GhostEntries      []string   `json:"ghost_entries"`
 	Message           string     `json:"message"`

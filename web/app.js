@@ -1,3 +1,47 @@
+// ==================== 方案 B 无感防跨站请求拦截器 (自动为所有 /api/ 请求附加同源自定义头) ====================
+(function installQMDClientHeaderGuard() {
+  if (typeof window === "undefined") return;
+  const origFetch = window.fetch;
+  if (typeof origFetch === "function") {
+    window.fetch = function(input, init) {
+      const urlStr = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      if (urlStr.startsWith("/api/") || urlStr.startsWith(window.location.origin + "/api/")) {
+        const nextInit = Object.assign({}, init || {});
+        const headers = new Headers(nextInit.headers || (input instanceof Request ? input.headers : undefined));
+        if (!headers.has("X-QMD-Client")) {
+          headers.set("X-QMD-Client", "1");
+        }
+        nextInit.headers = headers;
+        return origFetch.call(this, input, nextInit);
+      }
+      return origFetch.call(this, input, init);
+    };
+  }
+  const origXHROpen = XMLHttpRequest.prototype.open;
+  const origXHRSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__qmdUrl = typeof url === "string" ? url : "";
+    return origXHROpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function() {
+    if (this.__qmdUrl && (this.__qmdUrl.startsWith("/api/") || this.__qmdUrl.startsWith(window.location.origin + "/api/"))) {
+      try { this.setRequestHeader("X-QMD-Client", "1"); } catch (e) {}
+    }
+    return origXHRSend.apply(this, arguments);
+  };
+})();
+
+// 严格校验缩略图 URL，仅允许安全的相对 /api/thumb 路径或图片 data:image/...;base64，阻断属性注入与 XSS
+function sanitizeThumbUrl(src) {
+  if (!src || typeof src !== "string") return "";
+  const s = src.trim();
+  if (s.startsWith("/api/thumb?")) return s.replace(/"/g, "&quot;");
+  if (/^data:image\/(png|jpe?g|webp|gif|bmp);base64,[A-Za-z0-9+/=\s]+$/i.test(s)) {
+    return s.replace(/\s+/g, "");
+  }
+  return "";
+}
+
 function formatMediaDuration(sec) {
   if (!sec || isNaN(sec) || sec < 0) sec = 0;
   sec = Math.floor(sec);
@@ -15,7 +59,8 @@ function formatMediaDuration(sec) {
 function makeElementDraggable(dragHandle, targetEl) {
   if (!dragHandle || !targetEl) return;
   dragHandle.onmousedown = (e) => {
-    if (e.target.tagName === "BUTTON" || e.target.classList.contains("close-x")) return;
+    if (targetEl.classList.contains("maximized")) return;
+    if (e.target && e.target.closest("button, a, input, select, textarea, .close-x")) return;
     let isDragging = true;
     let startX = e.clientX;
     let startY = e.clientY;
@@ -109,6 +154,9 @@ function getChunkProgressText(item) {
     return `${done}/${total} 分片已缓冲`;
   }
   if (item.type === "share_recv") {
+    if (item.stage_detail && item.stage_detail.includes("接收")) {
+      return `${done}/${total} 分片已送达`;
+    }
     return `${done}/${total} 分片已归档`;
   }
   return `${done}/${total} 分片已落盘`;
@@ -123,38 +171,100 @@ function getTaskTimeLabel(item) {
   return "下载用时";
 }
 
-// 区块化分片进度条渲染函数 (根据分片完成与活跃状态动态变色)
+// 统一分片总数计算（与后端 RawChunkSizeFromTarget 严格对齐：扣除 36 字节协议头开销）
+function calcExpectedChunks(size, existingTotalChunks) {
+  if (existingTotalChunks && existingTotalChunks > 0) {
+    return existingTotalChunks;
+  }
+  const rawChunkSize = Math.max(1, (configuredChunkSizeBytes || 52428799) - 36);
+  return Math.max(1, Math.ceil((size || 0) / rawChunkSize));
+}
+
+// 统一任务状态配色（用于状态文案与右侧百分比）
+function getTaskStatusColor(item) {
+  if (item.status === "completed") {
+    return { statusColor: "#10b981", statusBold: true, pctColor: "#10b981" };
+  }
+  if (item.status === "failed") {
+    return { statusColor: "#ef4444", statusBold: true, pctColor: "#ef4444" };
+  }
+  if (item.status === "cancelled") {
+    return { statusColor: "#94a3b8", statusBold: false, pctColor: "#94a3b8" };
+  }
+  if (item.status === "paused") {
+    return { statusColor: "#d97706", statusBold: true, pctColor: "#d97706" };
+  }
+  const isRetrying = (item.retrying_chunks && item.retrying_chunks.length > 0) ||
+    Boolean(item.stage_detail && (item.stage_detail.includes("重试") || item.stage_detail.includes("避让") || item.stage_detail.includes("频控")));
+  if (isRetrying) {
+    return { statusColor: "#f97316", statusBold: true, pctColor: "#f97316" };
+  }
+  return { statusColor: "", statusBold: false, pctColor: "var(--primary)" };
+}
+
+// 区块化分片进度条渲染函数 (根据分片完成、失败、重试、落盘、暂停与活跃状态动态变色)
 // 严格按固定的实际分片数渲染，每个颗粒方块严格对应 1 个物理切片
 function renderChunkBlocks(item) {
-  const rawChunkSize = Math.max(1, (configuredChunkSizeBytes || 52428799) - 36);
-  const total = Math.max(1, item.total_chunks || Math.ceil((item.total || item.size || 0) / rawChunkSize) || 1);
+  const total = calcExpectedChunks(item.total || item.size || 0, item.total_chunks);
   const completedSet = new Set(item.completed_chunks || []);
   const writingSet = new Set(item.writing_chunks || []);
   const activeSet = new Set(item.active_chunks || []);
+  const retryingSet = new Set(item.retrying_chunks || []);
+  const failedSet = new Set(item.failed_chunks || []);
+  const isRetryingStage = Boolean(item.stage_detail && (item.stage_detail.includes("重试") || item.stage_detail.includes("避让") || item.stage_detail.includes("频控")));
+
+  let firstIncomplete = 0;
+  for (let idx = 1; idx <= total; idx++) {
+    if (!completedSet.has(idx)) {
+      firstIncomplete = idx;
+      break;
+    }
+  }
+
+  // 当任务已失败但后端未返回明确 failed_chunks 时，精准回退标红正在传输/写入/当前或首个未完成分片，确保失败必有红块
+  const fallbackFailedSet = new Set();
+  if (item.status === "failed" && failedSet.size === 0) {
+    if (activeSet.size > 0) {
+      activeSet.forEach(c => { if (!completedSet.has(c)) fallbackFailedSet.add(c); });
+    } else if (writingSet.size > 0) {
+      writingSet.forEach(c => { if (!completedSet.has(c)) fallbackFailedSet.add(c); });
+    }
+    if (fallbackFailedSet.size === 0) {
+      if (item.current_chunk && item.current_chunk >= 1 && item.current_chunk <= total && !completedSet.has(item.current_chunk)) {
+        fallbackFailedSet.add(item.current_chunk);
+      } else if (firstIncomplete > 0) {
+        fallbackFailedSet.add(firstIncomplete);
+      } else {
+        fallbackFailedSet.add(total);
+      }
+    }
+  }
+
+  const fallbackCurrent = (item.current_chunk && item.current_chunk >= 1 && item.current_chunk <= total && !completedSet.has(item.current_chunk))
+    ? item.current_chunk
+    : (firstIncomplete || 1);
 
   let html = "";
   for (let i = 1; i <= total; i++) {
     let stateClass = "waiting";
     let title = `切片 #${i} (排队等待)`;
 
-    // 核心修复：当前序切片已完成，或者当前指针已推进到 i 之后，确保前序颗粒绝对不灭！
-    const isSequentialDone = (item.current_chunk && i < item.current_chunk && (item.type === "upload" || item.type === "share"));
-    const retryingSet = new Set(item.retrying_chunks || []);
-    const isRetryingStage = Boolean(item.stage_detail && (item.stage_detail.includes("重试") || item.stage_detail.includes("避让") || item.stage_detail.includes("频控")));
-
-    if (item.status === "completed" || completedSet.has(i) || isSequentialDone) {
+    if (item.status === "completed" || (completedSet.has(i) && !failedSet.has(i) && !fallbackFailedSet.has(i))) {
       stateClass = "completed";
       title = `切片 #${i} (✔ 已完成)`;
-    } else if (item.status === "failed" && (i === (item.current_chunk || 1) || activeSet.has(i))) {
+    } else if (failedSet.has(i) || fallbackFailedSet.has(i)) {
       stateClass = "failed";
       title = `切片 #${i} (❌ 传输失败，可点击重试)`;
-    } else if (retryingSet.has(i) || (isRetryingStage && (i === (item.current_chunk || 1) || activeSet.has(i)))) {
+    } else if (retryingSet.has(i) || (retryingSet.size === 0 && isRetryingStage && item.status === "running" && (activeSet.has(i) || (activeSet.size === 0 && i === fallbackCurrent)))) {
       stateClass = "retrying";
       title = `切片 #${i} (⏳ 触发重试/频控避让中)`;
+    } else if (item.status === "paused" && (writingSet.has(i) || activeSet.has(i) || (writingSet.size === 0 && activeSet.size === 0 && i === fallbackCurrent))) {
+      stateClass = "paused";
+      title = `切片 #${i} (⏸ 已暂停)`;
     } else if (writingSet.has(i)) {
       stateClass = "writing";
       title = `切片 #${i} (💿 正在解密落盘)`;
-    } else if (activeSet.has(i) || (item.status === "running" && i === (item.current_chunk || 1))) {
+    } else if (item.status === "running" && (activeSet.has(i) || (activeSet.size === 0 && writingSet.size === 0 && retryingSet.size === 0 && i === fallbackCurrent))) {
       stateClass = "active";
       title = `切片 #${i} (⚡ 正在传输)`;
     }
@@ -225,9 +335,10 @@ function renderItemActionButtons(item) {
     return `<span class="btn-item-locked" title="系统关键任务，执行中不可取消">🔒 维护中</span>`;
   }
   if (item.status === "failed") {
+    const safeId = escapeHtml(item.id);
     return `
-      <button class="btn-item-retry" data-id="${item.id}" title="重新加入队列重试此任务"><span>🔄</span><span>重试</span></button>
-      <button class="btn-item-cancel" data-id="${item.id}" title="清除此失败记录"><span>✖</span><span>清除</span></button>
+      <button class="btn-item-retry" data-id="${safeId}" title="重新加入队列重试此任务"><span>🔄</span><span>重试</span></button>
+      <button class="btn-item-cancel" data-id="${safeId}" title="清除此失败记录"><span>✖</span><span>清除</span></button>
     `;
   }
   if (item.stage === "落盘与哈希核验" || (item.stage_detail && item.stage_detail.includes("核验"))) {
@@ -235,30 +346,47 @@ function renderItemActionButtons(item) {
   }
   if (item.status === "completed") {
     return `
-      <button class="btn-item-done" data-id="${item.id}" title="已完成，点击从列表移除此项">
+      <button class="btn-item-done" data-id="${escapeHtml(item.id)}" title="已完成，点击从列表移除此项">
         <span>✔</span><span>完成</span>
       </button>
     `;
   }
   if (item.status === "cancelled") {
     return `
-      <button class="btn-item-done btn-item-close" data-id="${item.id}" title="已取消，点击关闭并从列表移除">
+      <button class="btn-item-done btn-item-close" data-id="${escapeHtml(item.id)}" title="已取消，点击关闭并从列表移除">
         <span>✖</span><span>关闭</span>
       </button>
     `;
   }
+  const safeId = escapeHtml(item.id);
+  const safeBackend = escapeHtml(item.backend_id || "");
   const canPause = (item.type === "upload" || item.type === "download");
   const toggleBtnHtml = canPause ? `
-    <button class="btn-item-toggle" data-id="${item.id}" data-backend="${item.backend_id || ''}" title="${item.status === "paused" ? "继续传输" : "暂停传输"}">
+    <button class="btn-item-toggle" data-id="${safeId}" data-backend="${safeBackend}" title="${item.status === "paused" ? "继续传输" : "暂停传输"}">
       <span class="btn-toggle-icon">${item.status === "paused" ? "▶" : "⏸"}</span><span class="btn-toggle-text">${item.status === "paused" ? "继续" : "暂停"}</span>
     </button>
   ` : "";
   return `
     ${toggleBtnHtml}
-    <button class="btn-item-cancel" data-id="${item.id}" title="取消此传输任务并释放资源">
+    <button class="btn-item-cancel" data-id="${safeId}" title="取消此传输任务并释放资源">
       <span>✖</span><span>取消</span>
     </button>
   `;
+}
+
+function findTransferCardById(root, id) {
+  if (!root || id === undefined || id === null) return null;
+  const target = String(id);
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    try {
+      return root.querySelector(`.transfer-item-card[data-id="${CSS.escape(target)}"]`);
+    } catch (e) {}
+  }
+  const cards = root.querySelectorAll(".transfer-item-card");
+  for (let i = 0; i < cards.length; i++) {
+    if (cards[i].dataset.id === target) return cards[i];
+  }
+  return null;
 }
 
 // 全局 HTML 转义安全工具函数 (防 XSS 与模板异常)
@@ -272,7 +400,7 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
-// 递归提取拖拽目录与子文件（支持深层嵌套文件夹树解析）
+// 递归提取拖拽目录与子文件（支持深层嵌套文件夹树解析，同时保留顶层目录与空文件夹清单）
 async function extractFilesFromDataTransfer(dataTransfer) {
   const items = dataTransfer.items;
   if (!items || items.length === 0) {
@@ -280,6 +408,9 @@ async function extractFilesFromDataTransfer(dataTransfer) {
   }
 
   const fileList = [];
+  const topDirs = [];
+  const emptyDirs = [];
+
   async function traverseEntry(entry, path = "") {
     if (entry.isFile) {
       const file = await new Promise((resolve) => {
@@ -295,6 +426,10 @@ async function extractFilesFromDataTransfer(dataTransfer) {
         fileList.push(file);
       }
     } else if (entry.isDirectory) {
+      const curDirPath = path ? path + "/" + entry.name : entry.name;
+      if (!path) {
+        topDirs.push(entry.name);
+      }
       const dirReader = entry.createReader();
       const readAllEntries = async () => {
         let allEntries = [];
@@ -309,8 +444,12 @@ async function extractFilesFromDataTransfer(dataTransfer) {
       };
       try {
         const subEntries = await readAllEntries();
-        for (const sub of subEntries) {
-          await traverseEntry(sub, path ? path + "/" + entry.name : entry.name);
+        if (!subEntries || subEntries.length === 0) {
+          emptyDirs.push(curDirPath);
+        } else {
+          for (const sub of subEntries) {
+            await traverseEntry(sub, curDirPath);
+          }
         }
       } catch (e) {
         console.error("读取目录条目异常:", e);
@@ -339,7 +478,10 @@ async function extractFilesFromDataTransfer(dataTransfer) {
     await traverseEntry(entry);
   }
 
-  return fileList.length > 0 ? fileList : rawFilesSnapshot;
+  const result = (fileList.length > 0 || topDirs.length > 0) ? fileList : rawFilesSnapshot;
+  result.__qmdTopDirs = topDirs;
+  result.__qmdEmptyDirs = emptyDirs;
+  return result;
 }
 
 
@@ -353,7 +495,7 @@ function formatTransferSize(bytes) {
 }
 
 // QQMailDrive 前端核心业务逻辑
-// 作者: 杀熊 | 版本: v1.2.0
+// 作者: 杀熊 | 版本: v1.1.0
 
 let currentPath = "/";
 let filesData = [];
@@ -367,6 +509,8 @@ let isRefreshingImap = false;
 let isRefreshingHttp = false;
 let sessionSkipHttpPrompt = false; // 用户点击“暂不登录”后，在本次程序运行期间后续操作不再弹窗打扰
 let standaloneQRPollTimer = null;
+let standaloneQRPollSeq = 0;
+let pendingStandaloneQRCallback = null;
 
 // 纯净隔离空间名称格式化 (坚决过滤任何 QMD_ / qmd_ / 其他文件夹/ 前缀，避免前缀泄露至UI)
 function cleanFolderDisplayName(folder) {
@@ -402,7 +546,9 @@ let selectedTaskId = null;
 let clientTaskQueue = [];
 let isDispatcherRunning = false;
 let configuredDelayMS = 250;
-let maxUploadConcurrency = 1; // 上传严格保持单任务串行传输，大文件内部一个邮件接一个邮件发送
+let configuredFolderUploadMode = "ask"; // ask | zip | normal
+let activeZipView = null; // { node, entries, innerPath }
+const zipEntriesMemCache = new Map();
 let maxDownloadConcurrency = 3; // 大文件同时下载设置的上限
 
 // 任务完成刷新去重集合
@@ -413,18 +559,27 @@ document.addEventListener("DOMContentLoaded", () => {
   bindEvents();
 });
 
-// ==================== 顶部轻量非阻塞 Toast 提示 (严格单图标) ====================
-function showToast(msg, isError = false) {
+// ==================== 顶部轻量非阻塞 Toast 提示 (严格单图标 + 纯文本防 XSS) ====================
+function showToast(msg, isError = false, durationMs = 3000) {
   const container = document.getElementById("toastWrapper");
   if (!container) return;
-  const cleanMsg = (msg || "").replace(/^[✔✅❌⚠️\s]+/, "").trim();
+  const safeDuration = Math.max(1000, Number(durationMs) || 3000);
+  const fadeDelay = Math.max(300, safeDuration - 400);
+  const cleanMsg = String(msg || "").replace(/^[✔✅❌⚠️\s]+/, "").trim();
   const item = document.createElement("div");
   item.className = `toast-item ${isError ? 'toast-error' : ''}`;
-  item.innerHTML = `<span>${isError ? '⚠️' : '✔'}</span> <span>${cleanMsg}</span>`;
+  item.style.setProperty("--toast-fade-delay", `${fadeDelay}ms`);
+  const iconSpan = document.createElement("span");
+  iconSpan.textContent = isError ? "⚠️" : "✔";
+  const textSpan = document.createElement("span");
+  textSpan.textContent = cleanMsg;
+  item.appendChild(iconSpan);
+  item.appendChild(document.createTextNode(" "));
+  item.appendChild(textSpan);
   container.appendChild(item);
   setTimeout(() => {
     if (item.parentNode) item.parentNode.removeChild(item);
-  }, 3000);
+  }, safeDuration);
 }
 
 // ==================== 网页端自建交互弹窗 (彻底替换浏览器原生 prompt / confirm) ====================
@@ -581,7 +736,18 @@ function logWebTransfer(msg) {
   if (webClientLogs.length > 2000) {
     webClientLogs = webClientLogs.slice(webClientLogs.length - 2000);
   }
-  updateUnifiedLogs(false);
+  scheduleUnifiedLogRefresh();
+}
+
+let unifiedLogRefreshTimer = null;
+function scheduleUnifiedLogRefresh() {
+  const drawer = document.getElementById("logDrawer");
+  if (drawer && drawer.classList.contains("hidden")) return;
+  if (unifiedLogRefreshTimer) return;
+  unifiedLogRefreshTimer = setTimeout(() => {
+    unifiedLogRefreshTimer = null;
+    updateUnifiedLogs(false);
+  }, 150);
 }
 
 function updateChunkSizeLabel(bytes) {
@@ -590,9 +756,425 @@ function updateChunkSizeLabel(bytes) {
   if (el) el.innerText = `(约 ${mb} MB)`;
 }
 
+// ==================== 多账号池与顶部一键切号 ====================
+let savedAccountsCache = [];
+let isSwitchingAccount = false;
+let editingSavedAccountEmail = "";
+
+let loadStatusSeq = 0;
+let statusRetryTimer = null;
+let loadSpacesSeq = 0;
+let spacesRetryTimer = null;
+let zipOpenSeq = 0;
+let moveTreeSeq = 0;
+const dismissedTaskIds = new Map();
+
+function markTaskDismissed(id) {
+  if (!id) return;
+  dismissedTaskIds.set(String(id), Date.now());
+}
+
+function isTaskRecentlyDismissed(id) {
+  if (!id) return false;
+  const key = String(id);
+  const ts = dismissedTaskIds.get(key);
+  if (!ts) return false;
+  if (Date.now() - ts > 10000) {
+    dismissedTaskIds.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function resetFrontendStateForAccountSwitch(targetFolder) {
+  loadFilesSeq++;
+  spaceSwitchSeq++;
+  loadStatusSeq++;
+  loadSpacesSeq++;
+  zipOpenSeq++;
+  moveTreeSeq++;
+  if (statusRetryTimer) { clearTimeout(statusRetryTimer); statusRetryTimer = null; }
+  if (spacesRetryTimer) { clearTimeout(spacesRetryTimer); spacesRetryTimer = null; }
+
+  // 关闭画中画预览并清空旧账号传输队列与缓存，杜绝跨账号任务污染
+  try { closePreviewFn(); } catch (e) {}
+  clientTaskQueue.forEach(t => {
+    if (t && t.xhr) {
+      try { t.xhr.abort(); } catch (e) {}
+    }
+  });
+  clientTaskQueue = [];
+  activeTasks = [];
+  dismissedTaskIds.clear();
+  if (typeof zipEntriesMemCache !== "undefined" && zipEntriesMemCache && zipEntriesMemCache.clear) {
+    zipEntriesMemCache.clear();
+  }
+  sessionSkipHttpPrompt = false;
+  window.__lastKnownIndexVer = undefined;
+  window.__lastKnownCacheRev = undefined;
+
+  searchKeyword = "";
+  const searchInput = document.getElementById("searchInput");
+  if (searchInput) searchInput.value = "";
+  const searchClear = document.getElementById("searchClear");
+  if (searchClear) searchClear.classList.add("hidden");
+  const navAccountLabel = document.getElementById("navAccountLabel");
+  if (navAccountLabel) delete navAccountLabel.dataset.origText;
+
+  isolatedSpaces = [];
+  filesData = [];
+  selectedPaths.clear();
+  activeZipView = null;
+  currentPath = "/";
+  expandedFolders = new Set(["/"]);
+  expandedSpaces = new Set();
+  currentActiveStorageFolder = cleanFolderDisplayName(targetFolder || "MailDrive");
+  if (currentActiveStorageFolder) {
+    expandedSpaces.add(currentActiveStorageFolder);
+  }
+  renderSideTransferList();
+  updateBatchBar();
+  renderFolderTree();
+  updateBreadcrumb();
+  renderFiles();
+}
+
+function closeNavAccountDropdown() {
+  const switcher = document.getElementById("navAccountSwitcher");
+  const dropdown = document.getElementById("navAccountDropdown");
+  if (switcher) switcher.classList.remove("open");
+  if (dropdown) dropdown.classList.add("hidden");
+}
+
+function closeAddAccountForm() {
+  editingSavedAccountEmail = "";
+  const box = document.getElementById("addAccountBox");
+  const titleEl = document.getElementById("addAccountBoxTitle");
+  const emailEl = document.getElementById("newAccEmail");
+  const codeEl = document.getElementById("newAccAuthCode");
+  const nickEl = document.getElementById("newAccUserNick");
+  if (box) box.classList.add("hidden");
+  if (titleEl) titleEl.innerText = "➕ 添加新 QQ 邮箱账号";
+  if (emailEl) {
+    emailEl.value = "";
+    emailEl.readOnly = false;
+  }
+  if (codeEl) {
+    codeEl.value = "";
+    codeEl.placeholder = "16 位授权码（非 QQ 密码）";
+  }
+  if (nickEl) nickEl.value = "";
+}
+
+function openAddAccountForm(editAcc = null) {
+  const box = document.getElementById("addAccountBox");
+  const titleEl = document.getElementById("addAccountBoxTitle");
+  const emailEl = document.getElementById("newAccEmail");
+  const codeEl = document.getElementById("newAccAuthCode");
+  const nickEl = document.getElementById("newAccUserNick");
+  if (!box) return;
+  box.classList.remove("hidden");
+  if (editAcc) {
+    editingSavedAccountEmail = editAcc.email || "";
+    if (titleEl) titleEl.innerText = `✏️ 编辑账号: ${editAcc.email}`;
+    if (emailEl) {
+      emailEl.value = (editAcc.email || "").replace(/@qq\.com$/i, "");
+      emailEl.readOnly = true;
+    }
+    if (codeEl) {
+      codeEl.value = "";
+      codeEl.placeholder = "已保存授权码，留空表示不修改";
+    }
+    if (nickEl) nickEl.value = editAcc.user_nick || "";
+    if (nickEl) nickEl.focus();
+  } else {
+    editingSavedAccountEmail = "";
+    if (titleEl) titleEl.innerText = "➕ 添加新 QQ 邮箱账号";
+    if (emailEl) {
+      emailEl.value = "";
+      emailEl.readOnly = false;
+      emailEl.focus();
+    }
+    if (codeEl) {
+      codeEl.value = "";
+      codeEl.placeholder = "16 位授权码（非 QQ 密码）";
+    }
+    if (nickEl) nickEl.value = "";
+  }
+}
+
+function renderNavAccountDropdown() {
+  const listEl = document.getElementById("navAccountDropdownList");
+  const countEl = document.getElementById("accountDropdownCount");
+  const navAccBadge = document.getElementById("navAccountCountBadge");
+  if (countEl) countEl.innerText = `${savedAccountsCache.length} 个账号`;
+  if (navAccBadge) {
+    if (savedAccountsCache.length > 1) {
+      navAccBadge.innerText = String(savedAccountsCache.length);
+      navAccBadge.classList.remove("hidden");
+    } else {
+      navAccBadge.classList.add("hidden");
+    }
+  }
+  if (!listEl) return;
+  if (!savedAccountsCache || savedAccountsCache.length === 0) {
+    listEl.innerHTML = `<div class="saved-accounts-empty">暂无已保存账号</div>`;
+    return;
+  }
+  listEl.innerHTML = "";
+  savedAccountsCache.forEach(acc => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "account-dropdown-item" + (acc.is_current ? " active" : "");
+    const subParts = [];
+    if (acc.user_nick) subParts.push(acc.user_nick);
+    if (acc.storage_folder) subParts.push(`空间: ${acc.storage_folder}`);
+    btn.innerHTML = `
+      <div class="account-item-main">
+        <div class="account-item-email">${escapeHtml(acc.email)}</div>
+        ${subParts.length > 0 ? `<div class="account-item-sub">${escapeHtml(subParts.join(" · "))}</div>` : ""}
+      </div>
+      ${acc.is_current
+        ? `<span class="account-current-pill">当前</span>`
+        : `<span class="account-switch-hint">切换 ➔</span>`
+      }
+    `;
+    if (!acc.is_current) {
+      btn.onclick = () => quickSwitchAccount(acc.email);
+    }
+    listEl.appendChild(btn);
+  });
+}
+
+function renderSettingsAccountList() {
+  const listEl = document.getElementById("settingsAccountList");
+  if (!listEl) return;
+  if (!savedAccountsCache || savedAccountsCache.length === 0) {
+    listEl.innerHTML = `<div class="saved-accounts-empty">暂无已保存账号，点击右上角「➕ 添加账号」录入多个 QQ 邮箱</div>`;
+    return;
+  }
+  listEl.innerHTML = "";
+  savedAccountsCache.forEach(acc => {
+    const card = document.createElement("div");
+    card.className = "saved-account-card" + (acc.is_current ? " active" : "");
+    const metaParts = [];
+    if (acc.user_nick) metaParts.push(`昵称: ${acc.user_nick}`);
+    if (acc.storage_folder) metaParts.push(`上次空间: ${acc.storage_folder}`);
+
+    const infoDiv = document.createElement("div");
+    infoDiv.className = "saved-account-info";
+    infoDiv.innerHTML = `
+      <div class="saved-account-title-row">
+        <span class="saved-account-email">${escapeHtml(acc.email)}</span>
+        ${acc.is_current ? `<span class="account-current-pill">当前使用</span>` : ""}
+      </div>
+      <div class="saved-account-meta">${escapeHtml(metaParts.length > 0 ? metaParts.join(" · ") : "已保存 16 位 IMAP 授权码")}</div>
+    `;
+
+    const opsDiv = document.createElement("div");
+    opsDiv.className = "saved-account-ops";
+
+    if (!acc.is_current) {
+      const btnSwitch = document.createElement("button");
+      btnSwitch.type = "button";
+      btnSwitch.className = "saved-account-op-btn primary";
+      btnSwitch.innerText = "切换";
+      btnSwitch.onclick = () => quickSwitchAccount(acc.email);
+      opsDiv.appendChild(btnSwitch);
+    }
+
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "saved-account-op-btn";
+    btnEdit.innerText = "编辑";
+    btnEdit.onclick = () => openAddAccountForm(acc);
+    opsDiv.appendChild(btnEdit);
+
+    if (!acc.is_current) {
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "saved-account-op-btn danger";
+      btnDel.innerText = "删除";
+      btnDel.onclick = async () => {
+        if (!confirm(`确定从本机账号列表中移除 [${acc.email}] 吗？\n（仅移除本地登录记录，不会删除邮箱里的任何云端文件）`)) {
+          return;
+        }
+        try {
+          const res = await fetch("/api/accounts/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: acc.email })
+          });
+          const data = await res.json();
+          if (data.status === "ok") {
+            savedAccountsCache = Array.isArray(data.accounts) ? data.accounts : [];
+            renderNavAccountDropdown();
+            renderSettingsAccountList();
+            showToast(`✔ 已移除账号 ${acc.email}`);
+          } else {
+            showToast("❌ 移除失败: " + (data.message || ""), true);
+          }
+        } catch (err) {
+          showToast("❌ 移除请求异常: " + err.message, true);
+        }
+      };
+      opsDiv.appendChild(btnDel);
+    }
+
+    card.appendChild(infoDiv);
+    card.appendChild(opsDiv);
+    listEl.appendChild(card);
+  });
+}
+
+async function loadSavedAccounts() {
+  try {
+    const res = await fetch("/api/accounts");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.status === "ok" && Array.isArray(data.accounts)) {
+      savedAccountsCache = data.accounts;
+      renderNavAccountDropdown();
+      renderSettingsAccountList();
+    }
+  } catch (e) {}
+}
+
+async function quickSwitchAccount(targetEmail) {
+  if (!targetEmail || isSwitchingAccount) return;
+  isSwitchingAccount = true;
+  closeNavAccountDropdown();
+  showCloudLoading(true, `正在切换至账号 [${targetEmail}]...`, "正在清理旧账号缓存、连接新账号并同步云端主索引");
+  try {
+    const res = await fetch("/api/accounts/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: targetEmail })
+    });
+    const data = await res.json();
+    if (data.status !== "ok") {
+      showCloudLoading(false);
+      showToast("❌ " + (data.message || "切换账号失败"), true);
+      return;
+    }
+
+    document.getElementById("settingsModal").classList.add("hidden");
+    document.getElementById("firstRunModal").classList.add("hidden");
+    if (Array.isArray(data.accounts)) {
+      savedAccountsCache = data.accounts;
+    }
+    resetFrontendStateForAccountSwitch(data.folder || "MailDrive");
+    try {
+      localStorage.setItem("qmd_last_folder_" + (data.email || targetEmail), currentActiveStorageFolder);
+    } catch (e) {}
+
+    await loadStatus();
+    await loadSavedAccounts();
+    await loadFiles("/");
+    await loadIsolatedSpaces();
+    showCloudLoading(false);
+
+    logWebTransfer(`✔ [账号切换] 已切换至 ${data.email || targetEmail} (空间: ${currentActiveStorageFolder})`);
+    showToast(`✔ 已切换至 ${data.email || targetEmail}`);
+  } catch (err) {
+    showCloudLoading(false);
+    showToast("❌ 切换账号异常: " + (err && err.message ? err.message : "网络错误"), true);
+  } finally {
+    isSwitchingAccount = false;
+  }
+}
+
+async function submitNewOrEditAccount(switchNow) {
+  const emailInput = document.getElementById("newAccEmail");
+  const codeInput = document.getElementById("newAccAuthCode");
+  const nickInput = document.getElementById("newAccUserNick");
+  const btnSaveOnly = document.getElementById("btnSaveNewAccountOnly");
+  const btnSaveSwitch = document.getElementById("btnSaveAndSwitchAccount");
+
+  const rawEmail = emailInput ? emailInput.value.trim() : "";
+  if (!rawEmail) {
+    showToast("请输入 QQ 邮箱账号！", true);
+    if (emailInput) emailInput.focus();
+    return;
+  }
+  const finalEmail = rawEmail.includes("@") ? rawEmail : (rawEmail + "@qq.com");
+  const authCode = codeInput ? codeInput.value.trim() : "";
+  if (!authCode && !editingSavedAccountEmail) {
+    showToast("请输入 16 位 IMAP 授权码！", true);
+    if (codeInput) codeInput.focus();
+    return;
+  }
+  const userNick = nickInput ? nickInput.value.trim() : "";
+
+  if (btnSaveOnly) btnSaveOnly.disabled = true;
+  if (btnSaveSwitch) btnSaveSwitch.disabled = true;
+  showCloudLoading(
+    true,
+    switchNow ? `正在验证并切换至 [${finalEmail}]...` : `正在验证账号 [${finalEmail}]...`,
+    "正在连接 QQ 邮箱 IMAP 校验凭据并探测隔离空间"
+  );
+  try {
+    const res = await fetch("/api/accounts/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: finalEmail,
+        imap_auth_code: authCode,
+        user_nick: userNick,
+        switch_now: !!switchNow
+      })
+    });
+    const data = await res.json();
+    if (data.status !== "ok") {
+      showCloudLoading(false);
+      showToast("❌ " + (data.message || "保存账号失败"), true);
+      return;
+    }
+
+    if (Array.isArray(data.accounts)) {
+      savedAccountsCache = data.accounts;
+    }
+    closeAddAccountForm();
+    renderNavAccountDropdown();
+    renderSettingsAccountList();
+
+    if (data.switched) {
+      document.getElementById("settingsModal").classList.add("hidden");
+      resetFrontendStateForAccountSwitch(data.folder || "MailDrive");
+      await loadStatus();
+      await loadSavedAccounts();
+      await loadFiles("/");
+      await loadIsolatedSpaces();
+      showCloudLoading(false);
+      logWebTransfer(`✔ [账号切换] 已添加并切换至 ${data.email || finalEmail}`);
+      showToast(`✔ 已保存并切换至 ${data.email || finalEmail}`);
+    } else {
+      showCloudLoading(false);
+      await loadStatus();
+      showToast(`✔ 已保存账号 ${data.email || finalEmail}`);
+    }
+  } catch (err) {
+    showCloudLoading(false);
+    showToast("❌ 保存账号异常: " + (err && err.message ? err.message : "网络错误"), true);
+  } finally {
+    if (btnSaveOnly) btnSaveOnly.disabled = false;
+    if (btnSaveSwitch) btnSaveSwitch.disabled = false;
+  }
+}
+
 async function initApp() {
   await loadStatus();
   if (isConfiguredState) {
+    try {
+      const cfgRes = await fetch("/api/config");
+      if (cfgRes.ok) {
+        const cfg = await cfgRes.json();
+        if (cfg.folder_upload_mode) configuredFolderUploadMode = cfg.folder_upload_mode;
+        if (cfg.chunk_size_bytes) configuredChunkSizeBytes = cfg.chunk_size_bytes;
+        if (typeof cfg.request_delay_ms === "number" && cfg.request_delay_ms >= 0) configuredDelayMS = cfg.request_delay_ms;
+      }
+    } catch (e) {}
+    loadSavedAccounts();
     showCloudLoading(true);
     await loadFiles();
     showCloudLoading(false);
@@ -631,21 +1213,21 @@ function setBackendOfflineUI(offline) {
   if (offline) {
     if (btnImapStatus) {
       btnImapStatus.className = "status-pill-btn disconnected";
-      if (imapStatusText) imapStatusText.innerText = "IMAP通道 已断开";
-      btnImapStatus.title = "QQMailDrive 服务端已退出 / 本地连接已断开";
+      if (imapStatusText) imapStatusText.innerText = "IMAP 已断开";
+      btnImapStatus.title = "本地服务已断开";
     }
     if (btnHttpStatus) {
       btnHttpStatus.className = "status-pill-btn disconnected";
-      if (httpStatusText) httpStatusText.innerText = "HTTP通道 已断开";
-      btnHttpStatus.title = "QQMailDrive 服务端已退出 / 本地连接已断开";
+      if (httpStatusText) httpStatusText.innerText = "HTTP 已断开";
+      btnHttpStatus.title = "本地服务已断开";
     }
     if (connDot) connDot.classList.remove("connected");
-    if (connText) connText.innerText = "服务端已离线 (程序已退出)";
+    if (connText) connText.innerText = "服务已离线";
     if (navAccountLabel) {
       if (!navAccountLabel.dataset.origText && navAccountLabel.innerText && !navAccountLabel.innerText.includes("离线")) {
         navAccountLabel.dataset.origText = navAccountLabel.innerText;
       }
-      navAccountLabel.innerText = "服务端已退出 (已离线)";
+      navAccountLabel.innerText = "服务已离线";
     }
     if (offlineBanner) {
       offlineBanner.classList.remove("hidden");
@@ -661,15 +1243,17 @@ function setBackendOfflineUI(offline) {
 }
 
 async function loadStatus() {
+  const mySeq = ++loadStatusSeq;
   try {
     const res = await fetch("/api/status");
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
+    if (mySeq !== loadStatusSeq) return;
 
     backendFailCount = 0;
     if (isBackendOffline) {
       setBackendOfflineUI(false);
-      showToast("✔ 已恢复与 QQMailDrive 本地服务端的连接");
+      showToast("✔ 已恢复服务端连接");
     }
 
     const dot = document.getElementById("connDot");
@@ -688,11 +1272,11 @@ async function loadStatus() {
       if (navAccountLabel) navAccountLabel.innerText = "首次使用 (请配置)";
       if (btnImapStatus) {
         btnImapStatus.className = "status-pill-btn disconnected";
-        if (imapStatusText) imapStatusText.innerText = "IMAP通道 未连接";
+        if (imapStatusText) imapStatusText.innerText = "IMAP 未连接";
       }
       if (btnHttpStatus) {
         btnHttpStatus.className = "status-pill-btn disconnected";
-        if (httpStatusText) httpStatusText.innerText = "HTTP通道 未连接";
+        if (httpStatusText) httpStatusText.innerText = "HTTP 未连接";
       }
       document.getElementById("firstRunModal").classList.remove("hidden");
       // crash modal removed
@@ -701,6 +1285,16 @@ async function loadStatus() {
 
     if (navAccountLabel) {
       navAccountLabel.innerText = data.email || "未绑定账号";
+    }
+    const navAccBadge = document.getElementById("navAccountCountBadge");
+    if (navAccBadge) {
+      const cnt = Number(data.account_count) || 0;
+      if (cnt > 1) {
+        navAccBadge.innerText = String(cnt);
+        navAccBadge.classList.remove("hidden");
+      } else {
+        navAccBadge.classList.add("hidden");
+      }
     }
 
     // IMAP 通道连接状态判定
@@ -716,12 +1310,12 @@ async function loadStatus() {
     if (btnImapStatus && !isRefreshingImap) {
       if (isImapConnected) {
         btnImapStatus.className = "status-pill-btn connected";
-        if (imapStatusText) imapStatusText.innerText = "IMAP通道 已连接";
+        if (imapStatusText) imapStatusText.innerText = "IMAP 已连接";
         btnImapStatus.title = "IMAP 邮件存储长连接通道已就绪，工作正常 (点击可刷新状态)";
       } else {
         btnImapStatus.className = "status-pill-btn disconnected";
-        if (imapStatusText) imapStatusText.innerText = "IMAP通道 已断开";
-        btnImapStatus.title = "IMAP 邮件通道已断开 (点击可刷新连接)";
+        if (imapStatusText) imapStatusText.innerText = "IMAP 已断开";
+        btnImapStatus.title = "IMAP 已断开（点击重连）";
       }
     }
 
@@ -731,20 +1325,22 @@ async function loadStatus() {
     if (btnHttpStatus && !isRefreshingHttp) {
       if (isHttpChecking) {
         btnHttpStatus.className = "status-pill-btn connecting";
-        if (httpStatusText) httpStatusText.innerText = "HTTP通道 正在连接...";
+        if (httpStatusText) httpStatusText.innerText = "HTTP 连接中...";
         btnHttpStatus.title = "正在连接并检测云端会话 (点击可直接扫码登录)...";
-        // 自动延时再次拉取，探活或恢复完成后自动转为已连接或未连接，绝不卡死
-        setTimeout(() => {
+        // 自动延时再次拉取（单定时器去重，避免并发轮询风暴），探活或恢复完成后自动转为已连接或未连接
+        if (statusRetryTimer) clearTimeout(statusRetryTimer);
+        statusRetryTimer = setTimeout(() => {
+          statusRetryTimer = null;
           if (!isRefreshingHttp) loadStatus();
         }, 1500);
       } else if (isHttpConnected) {
         btnHttpStatus.className = "status-pill-btn connected";
-        if (httpStatusText) httpStatusText.innerText = "HTTP通道 已连接";
-        btnHttpStatus.title = "HTTP 网页免Base64直下通道已激活 (免除33%膨胀，极速5并发，点击可刷新状态)";
+        if (httpStatusText) httpStatusText.innerText = "HTTP 已连接";
+        btnHttpStatus.title = "HTTP 加速通道已连接（点击刷新）";
       } else {
         btnHttpStatus.className = "status-pill-btn disconnected";
-        if (httpStatusText) httpStatusText.innerText = "HTTP通道 未连接";
-        btnHttpStatus.title = "HTTP 网页极速通道未连接 (点击可扫码登录)";
+        if (httpStatusText) httpStatusText.innerText = "HTTP 未连接";
+        btnHttpStatus.title = "HTTP 加速通道未连接（点击扫码登录）";
       }
     }
 
@@ -762,8 +1358,9 @@ async function loadStatus() {
     fetch("/api/config").then(r => r.json()).then(cfg => {
       if (typeof cfg.request_delay_ms === "number" && cfg.request_delay_ms >= 0) configuredDelayMS = cfg.request_delay_ms; else configuredDelayMS = 250;
       if (typeof cfg.chunk_size_bytes === "number" && cfg.chunk_size_bytes > 0) configuredChunkSizeBytes = cfg.chunk_size_bytes; else configuredChunkSizeBytes = 52428799;
-      if (cfg.max_concurrency > 0) maxUploadConcurrency = cfg.max_concurrency;
-      if (cfg.chunk_download_concurrency > 0) maxDownloadConcurrency = cfg.chunk_download_concurrency; else maxDownloadConcurrency = 3;
+      const imapDlC = (typeof cfg.chunk_download_concurrency === "number" && cfg.chunk_download_concurrency >= 0) ? Math.min(1, cfg.chunk_download_concurrency) : 0;
+      const httpDlC = (typeof cfg.http_download_concurrency === "number" && cfg.http_download_concurrency >= 0) ? Math.min(8, cfg.http_download_concurrency) : 6;
+      maxDownloadConcurrency = Math.max(1, httpDlC > 0 ? Math.min(3, httpDlC) : Math.max(1, imapDlC));
     }).catch(()=>{});
     const sizeEl = document.getElementById("dispTotalSize");
     if (sizeEl) sizeEl.innerText = formatBytes(data.total_size || 0);
@@ -780,10 +1377,29 @@ async function loadStatus() {
   }
 }
 
+let loadFilesSeq = 0;
+
 async function loadFiles() {
+  const mySeq = ++loadFilesSeq;
   try {
     const res = await fetch("/api/files");
-    filesData = await res.json() || [];
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const nextData = await res.json();
+    // 竞态防护：快速切换空间或轮询重叠时丢弃已过期的旧响应
+    if (mySeq !== loadFilesSeq) return;
+    if (!Array.isArray(nextData)) {
+      throw new Error(nextData?.message || "文件列表格式异常");
+    }
+    filesData = nextData;
+
+    // 同步裁剪已被外部删除的幽灵选中项
+    const existingPathSet = new Set(filesData.map(f => f.virtual_path));
+    for (const p of Array.from(selectedPaths)) {
+      if (!existingPathSet.has(p)) selectedPaths.delete(p);
+    }
+    updateBatchBar();
 
     // 计算去重后的所有实际文件的总大小（严格排除文件夹，杜绝重复计算）
     const actualFiles = filesData.filter(f => !f.is_dir);
@@ -803,6 +1419,16 @@ async function loadFiles() {
       }
     }
 
+    // 若当前停留在某个 ZIP 文件夹视图中，同步检查该节点是否仍存在（若已被删除或改名则自动退出）
+    if (activeZipView && activeZipView.node) {
+      const latestNode = filesData.find(f => f.is_zip_folder && f.virtual_path === activeZipView.node.virtual_path);
+      if (latestNode) {
+        activeZipView.node = latestNode;
+      } else {
+        activeZipView = null;
+      }
+    }
+
     renderFolderTree();
     updateBreadcrumb();
     renderFiles();
@@ -815,10 +1441,14 @@ async function loadFiles() {
 
 function buildFolderTreeData() {
   const folderSet = new Set(["/"]);
+  const zipFolderMap = new Map();
 
   filesData.forEach(f => {
     if (f.is_dir) {
       folderSet.add(f.virtual_path);
+    } else if (f.is_zip_folder) {
+      folderSet.add(f.virtual_path);
+      zipFolderMap.set(f.virtual_path, f);
     }
     const parts = f.virtual_path.split("/").filter(Boolean);
     let cur = "";
@@ -837,7 +1467,8 @@ function buildFolderTreeData() {
     const parts = p.split("/").filter(Boolean);
     const name = parts[parts.length - 1];
     const parentPath = parts.length === 1 ? "/" : ("/" + parts.slice(0, -1).join("/"));
-    const node = { path: p, name, children: [], level: parts.length };
+    const zipNode = zipFolderMap.get(p) || null;
+    const node = { path: p, name, children: [], level: parts.length, isZipFolder: !!zipNode, zipNode };
     map[p] = node;
 
     if (map[parentPath]) {
@@ -862,9 +1493,12 @@ function closeSpaceActionMenu() {
 }
 
 async function loadIsolatedSpaces() {
+  const mySeq = ++loadSpacesSeq;
   try {
     const res = await fetch("/api/folders");
+    if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
+    if (mySeq !== loadSpacesSeq) return;
     if (data.status === "ok" && Array.isArray(data.folders)) {
       data.folders.sort((a, b) => {
         const aName = cleanFolderDisplayName(a.display_name || a.name);
@@ -877,8 +1511,13 @@ async function loadIsolatedSpaces() {
       });
       isolatedSpaces = data.folders;
       renderFolderTree();
+      if (spacesRetryTimer) {
+        clearTimeout(spacesRetryTimer);
+        spacesRetryTimer = null;
+      }
       if (isolatedSpaces.some(s => !s.stats_loaded)) {
-        setTimeout(() => {
+        spacesRetryTimer = setTimeout(() => {
+          spacesRetryTimer = null;
           loadIsolatedSpaces();
         }, 3000);
       }
@@ -908,6 +1547,7 @@ async function switchIsolatedSpace(targetFolder, forceRefresh = false) {
           localStorage.setItem("qmd_last_folder_" + emailHint, currentActiveStorageFolder);
         }
       } catch (e) {}
+      activeZipView = null;
       currentPath = "/";
       selectedPaths.clear();
       updateBatchBar();
@@ -915,7 +1555,7 @@ async function switchIsolatedSpace(targetFolder, forceRefresh = false) {
       await loadFiles("/");
       if (mySeq !== spaceSwitchSeq) return;
       if (forceRefresh) {
-        showToast(`✔ 已刷新并同步 [${currentActiveStorageFolder}] 索引！`);
+        showToast(`✔ 已同步 [${currentActiveStorageFolder}]`);
       }
     } else {
       showToast(`❌ 切换失败: ${sData.message || ""}`, true);
@@ -951,7 +1591,7 @@ async function renameIsolatedSpace(oldName) {
       if (cleanFolderDisplayName(currentActiveStorageFolder) === oldName) {
         currentActiveStorageFolder = trimmed;
       }
-      showToast(`✔ 隔离空间已成功改名为 [${trimmed}]！`);
+      showToast(`✔ 空间已重命名为 [${trimmed}]`);
       await loadStatus();
       await loadIsolatedSpaces();
     } else {
@@ -964,12 +1604,12 @@ async function renameIsolatedSpace(oldName) {
 
 async function deleteIsolatedSpace(folderName) {
   if (isolatedSpaces.length <= 1) {
-    showToast("⚠️ 禁止删除：当前仅剩最后一个隔离空间，网盘必须至少保留一个空间！", true);
+    showToast("⚠️ 至少需要保留一个空间", true);
     return;
   }
   const ok = await showConfirmDialog({
     title: "⚠️ 危险操作确认",
-    message: `确定要永久删除隔离空间「${folderName}」吗？\n\n【极其重要】：此操作将不可逆地物理抹除 QQ 邮箱云端该目录下的所有邮件分片与主索引，全部数据将被永久清除！`
+    message: `确定永久删除空间「${folderName}」？该空间内所有云端文件与索引将被清空且不可恢复。`
   });
   if (!ok) return;
   try {
@@ -982,10 +1622,11 @@ async function deleteIsolatedSpace(folderName) {
     if (dData.status === "ok") {
       expandedSpaces.delete(folderName);
       if (dData.switched) {
-        showToast(`✔ 已彻底抹除原活动空间 [${folderName}]，已自动切换至 [${dData.current_folder}]！`);
+        showToast(`✔ 已删除空间 [${folderName}]，已切换至 [${dData.current_folder}]`);
       } else {
-        showToast(`✔ 已成功彻底抹除闲置隔离空间 [${folderName}]！`);
+        showToast(`✔ 已删除空间 [${folderName}]`);
       }
+      activeZipView = null;
       currentPath = "/";
       selectedPaths.clear();
       await loadStatus();
@@ -1022,7 +1663,7 @@ function openSpaceActionMenu(anchorBtn, spaceName, isReceivedFolder) {
   if (!isReceivedFolder) {
     addItem("✏️ 改名", () => renameIsolatedSpace(spaceName));
   }
-  addItem("🔍 存储对账", async () => {
+  addItem("🔍 重构目录", async () => {
     const activeName = cleanFolderDisplayName(currentActiveStorageFolder);
     if (spaceName !== activeName) {
       await switchIsolatedSpace(spaceName, false);
@@ -1145,7 +1786,8 @@ function renderFolderTree() {
       if (!isCurrentSpace) {
         await switchIsolatedSpace(displayName, false);
       } else {
-        if (currentPath !== "/") {
+        if (currentPath !== "/" || activeZipView) {
+          activeZipView = null;
           currentPath = "/";
           selectedPaths.clear();
           updateBatchBar();
@@ -1194,7 +1836,9 @@ function renderFolderTree() {
 function renderTreeNode(node, container) {
   const hasChildren = node.children && node.children.length > 0;
   const isExpanded = expandedFolders.has(node.path);
-  const isActive = currentPath === node.path;
+  const isActive = node.isZipFolder
+    ? (activeZipView && activeZipView.node && activeZipView.node.virtual_path === node.path)
+    : (!activeZipView && currentPath === node.path);
 
   const row = document.createElement("div");
   row.className = `tree-item-row ${isActive ? 'active' : ''}`;
@@ -1227,13 +1871,24 @@ function renderTreeNode(node, container) {
   const label = document.createElement("span");
   label.className = "tree-label";
   label.innerText = node.name;
-  label.title = node.path;
+  label.title = node.isZipFolder ? `${node.path} (ZIP 压缩文件夹)` : node.path;
 
   row.appendChild(arrow);
   row.appendChild(icon);
   row.appendChild(label);
+  if (node.isZipFolder) {
+    const badge = document.createElement("span");
+    badge.className = "zip-tail-badge";
+    badge.innerText = "zip";
+    row.appendChild(badge);
+  }
 
   row.onclick = () => {
+    if (node.isZipFolder && node.zipNode) {
+      openZipFolderView(node.zipNode, "");
+      return;
+    }
+    activeZipView = null;
     currentPath = node.path;
     selectedPaths.clear();
     updateBatchBar();
@@ -1256,12 +1911,147 @@ function renderTreeNode(node, container) {
   }
 }
 
+// ==================== ZIP 文件夹只读浏览与整包下载拦截 ====================
+
+async function openZipFolderView(zipNode, innerPath = "") {
+  if (!zipNode || !zipNode.is_zip_folder) return;
+  const mySeq = ++zipOpenSeq;
+  const cacheKey = `${zipNode.id || ""}_${zipNode.sha256 || ""}_${zipNode.size || 0}`;
+  let entries = zipEntriesMemCache.get(cacheKey);
+  if (!entries) {
+    showCloudLoading(true, `正在解析 ZIP 文件夹 "${zipNode.name}" 目录...`, "按需拉取末尾切片解析目录结构（无需下载整个压缩包）");
+    try {
+      const res = await fetch(`/api/zip/entries?path=${encodeURIComponent(zipNode.virtual_path)}`);
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(txt || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (mySeq !== zipOpenSeq) return;
+      entries = Array.isArray(data.entries) ? data.entries : [];
+      zipEntriesMemCache.set(cacheKey, entries);
+    } catch (err) {
+      if (mySeq === zipOpenSeq) {
+        showCloudLoading(false);
+        showToast("❌ 读取 ZIP 文件夹目录失败: " + err.message, true);
+      }
+      return;
+    }
+    if (mySeq !== zipOpenSeq) return;
+    showCloudLoading(false);
+  }
+  if (mySeq !== zipOpenSeq) return;
+
+  // 定位外层普通父目录，方便退出或面包屑回退
+  const lastSlash = (zipNode.virtual_path || "/").lastIndexOf("/");
+  currentPath = lastSlash > 0 ? zipNode.virtual_path.slice(0, lastSlash) : "/";
+  activeZipView = {
+    node: zipNode,
+    entries,
+    innerPath: (innerPath || "").replace(/^\/+|\/+$/g, "")
+  };
+  selectedPaths.clear();
+  updateBatchBar();
+  renderFolderTree();
+  updateBreadcrumb();
+  renderFiles();
+}
+
+function exitZipFolderView() {
+  if (!activeZipView) return;
+  activeZipView = null;
+  selectedPaths.clear();
+  updateBatchBar();
+  renderFolderTree();
+  updateBreadcrumb();
+  renderFiles();
+}
+
+async function promptDownloadWholeZipFolder(zipNode, innerFileName) {
+  if (!zipNode) return;
+  const dlName = zipNode.name.toLowerCase().endsWith(".zip") ? zipNode.name : (zipNode.name + ".zip");
+  const itemTip = innerFileName ? `文件 "${innerFileName}"` : "所选文件";
+  const ok = await showConfirmDialog({
+    title: "📦 提示：需要下载整个文件夹",
+    message: `${itemTip} 位于压缩文件夹 "${zipNode.name}" (zip) 中，无法单独下载内部单个文件。\n\n是否立即下载整个文件夹 (${dlName}，约 ${formatBytes(zipNode.size || 0)})？`,
+    isDanger: false,
+    confirmText: "📥 下载整个文件夹",
+    cancelText: "取消"
+  });
+  if (ok) {
+    requestWebDownload(zipNode);
+  }
+}
+
+function syncZipReadonlyUI() {
+  const banner = document.getElementById("zipReadonlyBanner");
+  const bannerText = document.getElementById("zipReadonlyText");
+  const btnBannerDl = document.getElementById("btnZipBannerDownload");
+  const btnBannerExit = document.getElementById("btnZipBannerExit");
+  const btnNewFolder = document.getElementById("btnNewFolder");
+
+  if (activeZipView && activeZipView.node) {
+    if (banner) banner.classList.remove("hidden");
+    if (bannerText) {
+      bannerText.innerText = `ZIP 归档只读视图 [${activeZipView.node.name}] — 点击文件可按需局部在线预览，下载时需下载整个文件夹`;
+    }
+    if (btnBannerDl) {
+      btnBannerDl.onclick = () => requestWebDownload(activeZipView.node);
+    }
+    if (btnBannerExit) {
+      btnBannerExit.onclick = () => exitZipFolderView();
+    }
+    if (btnNewFolder) {
+      btnNewFolder.disabled = true;
+      btnNewFolder.title = "ZIP 压缩文件夹内部为只读视图，不支持新建子文件夹";
+    }
+  } else {
+    if (banner) banner.classList.add("hidden");
+    if (btnNewFolder) {
+      btnNewFolder.disabled = false;
+      btnNewFolder.title = "";
+    }
+  }
+}
+
 // ==================== 多维度排序与搜索过滤 ====================
 
 function getFilteredAndSortedFiles() {
   let list = [];
 
-  if (searchKeyword.trim() !== "") {
+  if (activeZipView && activeZipView.node) {
+    const parentZip = activeZipView.node;
+    const entries = activeZipView.entries || [];
+    const curInner = activeZipView.innerPath || "";
+    const kw = searchKeyword.trim().toLowerCase();
+
+    const matched = kw !== ""
+      ? entries.filter(e => (e.name || "").toLowerCase().includes(kw) || (e.path || "").toLowerCase().includes(kw))
+      : entries.filter(e => (e.parent || "") === curInner);
+
+    list = matched.map(e => {
+      let directCnt = 0;
+      if (e.is_dir) {
+        const prefix = e.path + "/";
+        directCnt = entries.filter(x => !x.is_dir && x.path.startsWith(prefix)).length;
+      }
+      return {
+        id: `zip_inner_${parentZip.id}_${e.path}`,
+        name: e.name,
+        virtual_path: `${parentZip.virtual_path}::${e.path}`,
+        inner_path: e.path,
+        is_dir: !!e.is_dir,
+        is_zip_folder: false,
+        is_zip_inner: true,
+        _parentZipNode: parentZip,
+        _zipPreviewUrl: `/api/zip/preview?path=${encodeURIComponent(parentZip.virtual_path)}&inner=${encodeURIComponent(e.path)}`,
+        size: e.size || 0,
+        mod_time: e.mod_time,
+        direct_count: directCnt,
+        is_media: !e.is_dir && /\.(jpg|jpeg|png|webp|gif|bmp|svg|mp4|mkv|mov|avi|webm|m4v)$/i.test(e.name || "")
+      };
+    });
+  } else if (searchKeyword.trim() !== "") {
     // 检索模式：全盘模糊搜索匹配的文件与文件夹
     const kw = searchKeyword.trim().toLowerCase();
     list = filesData.filter(f => f.name.toLowerCase().includes(kw));
@@ -1277,16 +2067,18 @@ function getFilteredAndSortedFiles() {
   }
 
   return list.sort((a, b) => {
-    if (a.is_dir !== b.is_dir) {
-      return a.is_dir ? -1 : 1;
+    const aFolder = !!(a.is_dir || a.is_zip_folder);
+    const bFolder = !!(b.is_dir || b.is_zip_folder);
+    if (aFolder !== bFolder) {
+      return aFolder ? -1 : 1;
     }
 
     let comp = 0;
     if (sortField === "name") {
       comp = a.name.localeCompare(b.name, "zh-CN", { numeric: true });
     } else if (sortField === "size") {
-      const sa = a.is_dir ? 0 : a.size;
-      const sb = b.is_dir ? 0 : b.size;
+      const sa = a.is_dir ? (a.size || 0) : (a.size || 0);
+      const sb = b.is_dir ? (b.size || 0) : (b.size || 0);
       comp = sa - sb;
     } else if (sortField === "time") {
       const ta = new Date(a.mod_time).getTime() || 0;
@@ -1322,11 +2114,34 @@ window.handleThumbError = function(img, fallbackIcon) {
   }
 };
 
+const PREVIEW_IMAGE_RE = /\.(jpg|jpeg|png|webp|gif|bmp|svg)$/i;
+const PREVIEW_VIDEO_RE = /\.(mp4|webm|mov|mkv|avi|m4v)$/i;
+const PREVIEW_AUDIO_RE = /\.(mp3|wav|ogg|oga|m4a|flac|aac|opus)$/i;
+const PREVIEW_PDF_RE = /\.pdf$/i;
+const PREVIEW_TEXT_RE = /\.(txt|md|markdown|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|env|csv|tsv|xml|sql|html|htm|css|scss|less|js|jsx|ts|tsx|vue|svelte|go|py|java|kt|c|cpp|cc|h|hpp|rs|rb|php|cs|swift|sh|bash|ps1|bat|cmd|dockerfile|gitignore|properties)$/i;
+
+function isPreviewableFileName(name) {
+  if (!name) return false;
+  return PREVIEW_IMAGE_RE.test(name) || PREVIEW_VIDEO_RE.test(name) || PREVIEW_AUDIO_RE.test(name) || PREVIEW_PDF_RE.test(name) || PREVIEW_TEXT_RE.test(name);
+}
+
+function getFileIconByName(name) {
+  if (!name) return "📄";
+  if (/\.(mp4|mkv|mov|avi|webm|m4v|flv|wmv)$/i.test(name)) return "🎬";
+  if (/\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(name)) return "🎵";
+  if (/\.(jpg|jpeg|png|webp|gif|bmp|svg)$/i.test(name)) return "🖼️";
+  if (/\.pdf$/i.test(name)) return "📕";
+  if (/\.(txt|md|markdown|log|json|yaml|yml|xml|csv|sql|html|htm|css|js|ts|jsx|tsx|go|py|java|c|cpp|h|rs|sh|ps1|bat|ini|conf|env)$/i.test(name)) return "📝";
+  if (/\.(zip|rar|7z|tar|gz)$/i.test(name)) return "🗜️";
+  return "📄";
+}
+
 function renderFiles() {
   const container = document.getElementById("fileContainer");
   const contentList = document.getElementById("fileContentList");
   if (!container || !contentList) return;
 
+  syncZipReadonlyUI();
   contentList.innerHTML = "";
 
   if (isListView) {
@@ -1348,12 +2163,15 @@ function renderFiles() {
   const curFiles = getFilteredAndSortedFiles();
 
   if (curFiles.length === 0) {
+    const emptyTip = searchKeyword
+      ? '未找到匹配的文件或文件夹'
+      : (activeZipView ? '此 ZIP 文件夹目录下暂无文件' : '当前目录下暂无文件，直接将文件拖拽至此白色区域即可上传');
     contentList.innerHTML = `
       <div style="text-align: center; color: #94a3b8; padding: 50px 0; width: 100%;">
         <p style="font-size: 36px; margin-bottom: 8px;">📂</p>
-        <p>${searchKeyword ? '未找到匹配的文件或文件夹' : '当前目录下暂无文件，直接将文件拖拽至此白色区域即可上传'}</p>
+        <p>${emptyTip}</p>
       </div>`;
-    updateBatchBar();
+    updateBatchBar(curFiles);
     return;
   }
 
@@ -1398,19 +2216,32 @@ function renderFiles() {
       const row = document.createElement("div");
       row.className = "table-item-row";
       const isChecked = selectedPaths.has(f.virtual_path);
+      const isFolderLike = !!(f.is_dir || f.is_zip_folder);
 
       let thumbHtml = "";
-      if (f.is_dir) {
+      if (isFolderLike) {
         thumbHtml = `<div class="list-thumb-box"><span class="list-icon-generic">📁</span></div>`;
+      } else if (f.is_zip_inner) {
+        thumbHtml = `<div class="list-thumb-box"><span class="list-icon-generic">${getFileIconByName(f.name)}</span></div>`;
       } else if (f.thumb_base64 || f.is_media || f.name.match(/\.(jpg|jpeg|png|webp|gif|bmp|mp4|mkv|mov|avi|webm)$/i)) {
-        const tSrc = f.thumb_base64 || `/api/thumb?path=${encodeURIComponent(f.virtual_path)}`;
+        const tSrc = sanitizeThumbUrl(f.thumb_base64) || `/api/thumb?path=${encodeURIComponent(f.virtual_path)}`;
         const fallbackIcon = f.name.match(/\.(mp4|mkv|mov|avi|webm)$/i) ? '🎬' : '🖼️';
         thumbHtml = `<div class="list-thumb-box"><img class="list-thumb-img" src="${tSrc}" loading="lazy" alt="" onerror="handleThumbError(this,'${fallbackIcon}')"></div>`;
       } else {
-        thumbHtml = `<div class="list-thumb-box"><span class="list-icon-generic">📄</span></div>`;
+        thumbHtml = `<div class="list-thumb-box"><span class="list-icon-generic">${getFileIconByName(f.name)}</span></div>`;
       }
 
       const timeStr = (f.is_shared_in ? '📬 ' : '') + formatDateTime(f.mod_time);
+      const safeNameHtml = escapeHtml(f.name);
+      const zipBadgeHtml = f.is_zip_folder ? `<span class="zip-tail-badge" title="压缩归档文件夹">zip</span>` : '';
+      const countBadgeHtml = isFolderLike ? `<span class="item-count-badge">${f.direct_count || 0}个文件</span>` : '';
+      const canPreviewZipItem = f.is_zip_inner && !f.is_dir && isPreviewableFileName(f.name);
+      const nameTip = isFolderLike ? "点击进入文件夹" : (f.is_zip_inner ? (canPreviewZipItem ? "点击在线预览" : "该格式暂不支持在线预览") : "点击进入/预览");
+      const actionsHtml = f.is_zip_inner
+        ? `${canPreviewZipItem ? '<button class="btn btn-secondary btn-sm btn-preview-item">预览</button>' : ''}<button class="btn btn-primary btn-sm btn-download">下载</button>`
+        : `<button class="btn btn-primary btn-sm btn-download">下载</button>
+           <button class="btn btn-secondary btn-sm btn-rename">重命名</button>
+           <button class="btn btn-secondary btn-sm btn-del">删除</button>`;
 
       row.innerHTML = `
         <div class="col-cb">
@@ -1418,42 +2249,53 @@ function renderFiles() {
         </div>
         <div class="col-name">
           ${thumbHtml}
-          <span class="list-name-text" title="点击进入/预览">${f.name}</span>${f.is_dir ? `<span class="item-count-badge">${f.direct_count || 0}个文件</span>` : ''}
+          <span class="list-name-text" title="${nameTip}">${safeNameHtml}</span>${zipBadgeHtml}${countBadgeHtml}
         </div>
         <div class="col-size">${formatBytes(f.size || 0)}</div>
         <div class="col-time">${timeStr}</div>
         <div class="col-actions">
-          <button class="btn btn-primary btn-sm btn-download">下载</button>
-          <button class="btn btn-secondary btn-sm btn-rename">重命名</button>
-          <button class="btn btn-secondary btn-sm btn-del">删除</button>
+          ${actionsHtml}
         </div>
       `;
 
       bindItemEvents(row, f);
       contentList.appendChild(row);
     });
-    updateBatchBar();
+    updateBatchBar(curFiles);
     return;
   }
 
-  // 2. 大图标网格模式渲染 (上大图、中名、下大小与修改时间、底3个按钮)
+  // 2. 大图标网格模式渲染 (上大图、中名、下大小与修改时间、底操作按钮)
   curFiles.forEach(f => {
     const card = document.createElement("div");
     card.className = "grid-card";
     const isChecked = selectedPaths.has(f.virtual_path);
+    const isFolderLike = !!(f.is_dir || f.is_zip_folder);
 
     let thumbHtml = "";
-    if (f.is_dir) {
+    const canPreviewZipItem = f.is_zip_inner && !f.is_dir && isPreviewableFileName(f.name);
+    if (isFolderLike) {
       thumbHtml = `<div class="grid-thumb-box" title="点击进入文件夹"><span class="grid-icon-generic">📁</span></div>`;
+    } else if (f.is_zip_inner) {
+      thumbHtml = `<div class="grid-thumb-box" title="${canPreviewZipItem ? "点击在线预览" : "该格式暂不支持在线预览"}"><span class="grid-icon-generic">${getFileIconByName(f.name)}</span></div>`;
     } else if (f.thumb_base64 || f.is_media || f.name.match(/\.(jpg|jpeg|png|webp|gif|bmp|mp4|mkv|mov|avi|webm)$/i)) {
-      const tSrc = f.thumb_base64 || `/api/thumb?path=${encodeURIComponent(f.virtual_path)}`;
+      const tSrc = sanitizeThumbUrl(f.thumb_base64) || `/api/thumb?path=${encodeURIComponent(f.virtual_path)}`;
       const fallbackIcon = f.name.match(/\.(mp4|mkv|mov|avi|webm)$/i) ? '🎬' : '🖼️';
       thumbHtml = `<div class="grid-thumb-box" title="点击预览"><img class="grid-thumb-img" src="${tSrc}" loading="lazy" alt="" onerror="handleThumbError(this,'${fallbackIcon}')"></div>`;
     } else {
-      thumbHtml = `<div class="grid-thumb-box" title="点击预览文档"><span class="grid-icon-generic">📄</span></div>`;
+      thumbHtml = `<div class="grid-thumb-box" title="点击预览文档"><span class="grid-icon-generic">${getFileIconByName(f.name)}</span></div>`;
     }
 
     const timeStr = (f.is_shared_in ? '📬 ' : '') + formatDateTime(f.mod_time);
+    const safeNameHtml = escapeHtml(f.name);
+    const zipBadgeHtml = f.is_zip_folder ? `<span class="zip-tail-badge" title="压缩归档文件夹">zip</span>` : '';
+    const countBadgeHtml = isFolderLike ? ` <span class="item-count-badge">${f.direct_count || 0}个文件</span>` : '';
+    const gridTitleTip = isFolderLike ? "点击进入文件夹" : (f.is_zip_inner ? (canPreviewZipItem ? "点击在线预览" : "该格式暂不支持在线预览") : "点击进入/预览");
+    const actionsHtml = f.is_zip_inner
+      ? `${canPreviewZipItem ? '<button class="btn btn-secondary btn-sm btn-preview-item">预览</button>' : ''}<button class="btn btn-primary btn-sm btn-download">下载</button>`
+      : `<button class="btn btn-primary btn-sm btn-download">下载</button>
+         <button class="btn btn-secondary btn-sm btn-rename">重命名</button>
+         <button class="btn btn-secondary btn-sm btn-del">删除</button>`;
 
     card.innerHTML = `
       <div class="grid-cb-wrap">
@@ -1461,15 +2303,13 @@ function renderFiles() {
       </div>
       ${thumbHtml}
       <div class="grid-meta">
-        <div class="grid-title" title="点击进入/预览">${f.name}${f.is_dir ? ` <span class="item-count-badge">${f.direct_count || 0}个文件</span>` : ''}</div>
+        <div class="grid-title" title="${gridTitleTip}">${safeNameHtml}${zipBadgeHtml}${countBadgeHtml}</div>
         <div class="grid-info-row">
-          <span>${f.is_dir ? ('📁 ' + formatBytes(f.size || 0)) : formatBytes(f.size || 0)}</span>
+          <span>${isFolderLike ? ('📁 ' + formatBytes(f.size || 0)) : formatBytes(f.size || 0)}</span>
           <span>${timeStr}</span>
         </div>
         <div class="grid-actions">
-          <button class="btn btn-primary btn-sm btn-download">下载</button>
-          <button class="btn btn-secondary btn-sm btn-rename">重命名</button>
-          <button class="btn btn-secondary btn-sm btn-del">删除</button>
+          ${actionsHtml}
         </div>
       </div>
     `;
@@ -1477,7 +2317,7 @@ function renderFiles() {
     bindItemEvents(card, f);
     contentList.appendChild(card);
   });
-  updateBatchBar();
+  updateBatchBar(curFiles);
 }
 
 // ==================== 右键上下文菜单模块 (支持单选与多选) ====================
@@ -1490,28 +2330,40 @@ function openContextMenu(clientX, clientY, file) {
 
   const count = selectedPaths.size;
   const ctxDownload = document.getElementById("ctxDownload");
+  const ctxCopy = document.getElementById("ctxCopy");
   const ctxMove = document.getElementById("ctxMove");
   const ctxRename = document.getElementById("ctxRename");
   const ctxDelete = document.getElementById("ctxDelete");
 
   const ctxShare = document.getElementById("ctxShare");
-  if (count > 1) {
-    if (ctxDownload) ctxDownload.querySelector(".ctx-text").innerText = `下载 (已选 ${count} 项)`;
-    if (ctxShare) ctxShare.querySelector(".ctx-text").innerText = `分享文件 (已选 ${count} 项)`;
-    if (ctxCopy) ctxCopy.querySelector(".ctx-text").innerText = `复制 (已选 ${count} 项)`;
-    if (ctxMove) ctxMove.querySelector(".ctx-text").innerText = `移动 (已选 ${count} 项)`;
-    if (ctxRename) ctxRename.classList.add("disabled");
-    if (ctxDelete) ctxDelete.querySelector(".ctx-text").innerText = `删除 (已选 ${count} 项)`;
+  if (file.is_zip_inner) {
+    if (ctxDownload) ctxDownload.querySelector(".ctx-text").innerText = "下载（需下载整个文件夹）";
+    [ctxShare, ctxCopy, ctxMove, ctxRename, ctxDelete].forEach(el => {
+      if (el) el.classList.add("disabled");
+    });
   } else {
-    if (ctxDownload) ctxDownload.querySelector(".ctx-text").innerText = file.is_dir ? "下载文件夹 (ZIP)" : "下载";
-    if (ctxShare) ctxShare.querySelector(".ctx-text").innerText = file.is_dir ? "分享文件夹" : "分享文件";
-    if (ctxCopy) ctxCopy.querySelector(".ctx-text").innerText = "复制";
-    if (ctxMove) ctxMove.querySelector(".ctx-text").innerText = "移动";
-    if (ctxRename) {
-      ctxRename.classList.remove("disabled");
-      ctxRename.querySelector(".ctx-text").innerText = "重命名";
+    [ctxShare, ctxCopy, ctxMove, ctxDelete].forEach(el => {
+      if (el) el.classList.remove("disabled");
+    });
+    if (count > 1) {
+      if (ctxDownload) ctxDownload.querySelector(".ctx-text").innerText = `下载 (已选 ${count} 项)`;
+      if (ctxShare) ctxShare.querySelector(".ctx-text").innerText = `分享文件 (已选 ${count} 项)`;
+      if (ctxCopy) ctxCopy.querySelector(".ctx-text").innerText = `复制 (已选 ${count} 项)`;
+      if (ctxMove) ctxMove.querySelector(".ctx-text").innerText = `移动 (已选 ${count} 项)`;
+      if (ctxRename) ctxRename.classList.add("disabled");
+      if (ctxDelete) ctxDelete.querySelector(".ctx-text").innerText = `删除 (已选 ${count} 项)`;
+    } else {
+      const isFolderLike = !!(file.is_dir || file.is_zip_folder);
+      if (ctxDownload) ctxDownload.querySelector(".ctx-text").innerText = isFolderLike ? "下载文件夹 (ZIP)" : "下载";
+      if (ctxShare) ctxShare.querySelector(".ctx-text").innerText = isFolderLike ? "分享文件夹" : "分享文件";
+      if (ctxCopy) ctxCopy.querySelector(".ctx-text").innerText = "复制";
+      if (ctxMove) ctxMove.querySelector(".ctx-text").innerText = "移动";
+      if (ctxRename) {
+        ctxRename.classList.remove("disabled");
+        ctxRename.querySelector(".ctx-text").innerText = "重命名";
+      }
+      if (ctxDelete) ctxDelete.querySelector(".ctx-text").innerText = "删除";
     }
-    if (ctxDelete) ctxDelete.querySelector(".ctx-text").innerText = "删除";
   }
 
   menu.classList.remove("hidden");
@@ -1576,9 +2428,36 @@ function bindItemEvents(el, f) {
     };
   }
 
-  // 点击图标或名称：直接进入文件夹或打开预览
+  // 点击图标或名称：直接进入文件夹 / 进入 ZIP 压缩文件夹 / 打开预览
   const triggerOpen = () => {
+    if (f.is_zip_folder) {
+      openZipFolderView(f, "");
+      return;
+    }
+    if (f.is_zip_inner) {
+      if (f.is_dir && activeZipView) {
+        activeZipView.innerPath = f.inner_path;
+        selectedPaths.clear();
+        updateBatchBar();
+        updateBreadcrumb();
+        renderFiles();
+      } else if (isPreviewableFileName(f.name)) {
+        openPreview(f);
+      } else if (f._parentZipNode) {
+        showConfirmDialog({
+          title: "📄 暂不支持在线预览",
+          message: `文件 "${f.name}" 暂不支持在网页端直接预览。\n\n如需查看，需要下载整个压缩文件夹 "${f._parentZipNode.name}" (${f._parentZipNode.name.toLowerCase().endsWith(".zip") ? f._parentZipNode.name : (f._parentZipNode.name + ".zip")}，约 ${formatBytes(f._parentZipNode.size || 0)})，是否立即下载？`,
+          isDanger: false,
+          confirmText: "📥 下载整个文件夹",
+          cancelText: "取消"
+        }).then(ok => {
+          if (ok) requestWebDownload(f._parentZipNode);
+        });
+      }
+      return;
+    }
     if (f.is_dir) {
+      activeZipView = null;
       currentPath = f.virtual_path;
       selectedPaths.clear();
       updateBatchBar();
@@ -1599,14 +2478,24 @@ function bindItemEvents(el, f) {
 
   // 整行或整卡片双击无阻碍进入文件夹或打开预览
   el.ondblclick = (e) => {
-    if (e.target.closest(".item-cb, .btn-download, .btn-rename, .btn-del, .col-actions")) return;
+    if (e.target.closest(".item-cb, .btn-download, .btn-preview-item, .btn-rename, .btn-del, .col-actions")) return;
     triggerOpen();
   };
 
-  // 下载按钮 (纯网页独立下载，不调用浏览器下载，支持并发)
+  // ZIP 内部行内预览按钮
+  const btnPrevItem = el.querySelector(".btn-preview-item");
+  if (btnPrevItem) {
+    btnPrevItem.onclick = () => openPreview(f);
+  }
+
+  // 下载按钮 (ZIP 内部点击下载 -> 提示需要下载整个文件夹；外层正常加入下载队列)
   const btnDownload = el.querySelector(".btn-download");
   if (btnDownload) {
     btnDownload.onclick = () => {
+      if (f.is_zip_inner && f._parentZipNode) {
+        promptDownloadWholeZipFolder(f._parentZipNode, f.name);
+        return;
+      }
       requestWebDownload(f);
     };
   }
@@ -1631,9 +2520,20 @@ function bindItemEvents(el, f) {
         const fd = new FormData();
         fd.append("old_path", f.virtual_path);
         fd.append("new_path", newPath);
-        await fetch("/api/fs/rename", { method: "POST", body: fd });
-        showToast("✔ 重命名成功！");
-        await loadFiles();
+        try {
+          const res = await fetch("/api/fs/rename", { method: "POST", body: fd });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.status === "ok") {
+            selectedPaths.delete(f.virtual_path);
+            updateBatchBar();
+            showToast("✔ 重命名成功！");
+            await loadFiles();
+          } else {
+            showToast("❌ 重命名失败: " + (data.message || `HTTP ${res.status}`), true);
+          }
+        } catch (err) {
+          showToast("❌ 重命名异常: " + err.message, true);
+        }
       }
     };
   }
@@ -1643,10 +2543,10 @@ function bindItemEvents(el, f) {
   if (btnDel) {
     btnDel.onclick = async () => {
       const msg = f.is_dir
-        ? `确定彻底删除文件夹 "${f.name}" 吗？\n将连同其内部的所有子文件及嵌套文件夹一并彻底物理删除！`
+        ? `确定删除文件夹 "${f.name}" 及其内部全部文件？不可恢复。`
         : `确定从云端永久删除 "${f.name}" 吗？`;
       const ok = await showConfirmDialog({
-        title: f.is_dir ? "🗑️ 彻底删除文件夹" : "🗑️ 彻底删除文件",
+        title: f.is_dir ? "🗑️ 删除文件夹" : "🗑️ 删除文件",
         message: msg,
         isDanger: true,
         confirmText: "彻底删除"
@@ -1673,7 +2573,7 @@ function initChannelStatusHandlers() {
 
       // 切换为正在刷新状态，不弹任何通知
       btnImapStatus.className = "status-pill-btn connecting";
-      if (imapStatusText) imapStatusText.innerText = "IMAP通道 正在刷新...";
+      if (imapStatusText) imapStatusText.innerText = "IMAP 刷新中...";
       btnImapStatus.title = "正在后台刷新 IMAP 通道连接状态...";
 
       let reconnected = false;
@@ -1691,13 +2591,12 @@ function initChannelStatusHandlers() {
       }
 
       if (!reconnected) {
-        // 没登录就弹窗登录
+        // 没登录就弹窗登录；已配置时通过 openSettingsModal 先拉取 /api/config 再弹窗，避免空白默认表单覆写配置
         if (!isConfiguredState) {
           const firstRunModal = document.getElementById("firstRunModal");
           if (firstRunModal) firstRunModal.classList.remove("hidden");
-        } else {
-          const settingsModal = document.getElementById("settingsModal");
-          if (settingsModal) settingsModal.classList.remove("hidden");
+        } else if (typeof window.__openSettingsModal === "function") {
+          window.__openSettingsModal();
         }
       }
     };
@@ -1716,7 +2615,7 @@ function initChannelStatusHandlers() {
       isRefreshingHttp = true;
 
       btnHttpStatus.className = "status-pill-btn connecting";
-      if (httpStatusText) httpStatusText.innerText = "HTTP通道 正在刷新...";
+      if (httpStatusText) httpStatusText.innerText = "HTTP 刷新中...";
       btnHttpStatus.title = "正在后台刷新 HTTP 网页通道状态...";
 
       let isValid = false;
@@ -1758,10 +2657,10 @@ function initChannelStatusHandlers() {
   }
 
   const btnRefreshQR = document.getElementById("btnStandaloneRefreshQR");
-  if (btnRefreshQR) btnRefreshQR.onclick = () => loadStandaloneQRCode();
+  if (btnRefreshQR) btnRefreshQR.onclick = () => loadStandaloneQRCode(pendingStandaloneQRCallback);
 
   const btnMaskRefresh = document.getElementById("btnStandaloneQRRefreshMask");
-  if (btnMaskRefresh) btnMaskRefresh.onclick = () => loadStandaloneQRCode();
+  if (btnMaskRefresh) btnMaskRefresh.onclick = () => loadStandaloneQRCode(pendingStandaloneQRCallback);
 }
 
 function openStandaloneQRModal(onSuccessCallback) {
@@ -1774,28 +2673,35 @@ function openStandaloneQRModal(onSuccessCallback) {
     tipEmail.innerText = (navAccount && navAccount.innerText) ? navAccount.innerText : "当前账号";
   }
 
+  pendingStandaloneQRCallback = (typeof onSuccessCallback === "function") ? onSuccessCallback : null;
   modal.classList.remove("hidden");
   stopStandaloneQRPoll();
-  loadStandaloneQRCode(onSuccessCallback);
+  loadStandaloneQRCode(pendingStandaloneQRCallback);
 }
 
-function closeStandaloneQRModal() {
+function closeStandaloneQRModal(skipStatusReload = false) {
   const modal = document.getElementById("webmailQRModal");
   if (modal) modal.classList.add("hidden");
+  pendingStandaloneQRCallback = null;
   stopStandaloneQRPoll();
   isRefreshingHttp = false;
-  loadStatus();
+  if (skipStatusReload !== true) {
+    loadStatus();
+  }
 }
 
 function stopStandaloneQRPoll() {
+  standaloneQRPollSeq++;
   if (standaloneQRPollTimer) {
-    clearInterval(standaloneQRPollTimer);
+    clearTimeout(standaloneQRPollTimer);
     standaloneQRPollTimer = null;
   }
 }
 
 async function loadStandaloneQRCode(onSuccessCallback) {
   stopStandaloneQRPoll();
+  const currentSeq = standaloneQRPollSeq;
+  let handled = false;
 
   const qrImg = document.getElementById("standaloneQRImg");
   const qrTip = document.getElementById("standaloneQRTip");
@@ -1807,14 +2713,30 @@ async function loadStandaloneQRCode(onSuccessCallback) {
   try {
     const res = await fetch("/api/webmail/qr");
     const data = await res.json();
-    if (data.status === "ok" && data.qr_b64) {
+    const modal = document.getElementById("webmailQRModal");
+    if (currentSeq !== standaloneQRPollSeq || !modal || modal.classList.contains("hidden")) {
+      return;
+    }
+    if (data.status === "ok" && data.qr_b64 && data.qrsig) {
       if (qrImg) qrImg.src = data.qr_b64;
-      const qrsig = data.qrsig || "";
+      const qrsig = data.qrsig;
       if (qrTip) qrTip.innerText = "请使用当前网盘账号对应的【手机 QQ】扫码授权";
 
-      standaloneQRPollTimer = setInterval(async () => {
-        const modal = document.getElementById("webmailQRModal");
-        if (!modal || modal.classList.contains("hidden")) {
+      const scheduleNext = () => {
+        if (handled || currentSeq !== standaloneQRPollSeq) return;
+        const m = document.getElementById("webmailQRModal");
+        if (!m || m.classList.contains("hidden")) {
+          stopStandaloneQRPoll();
+          return;
+        }
+        standaloneQRPollTimer = setTimeout(pollOnce, 1800);
+      };
+
+      const pollOnce = async () => {
+        standaloneQRPollTimer = null;
+        if (handled || currentSeq !== standaloneQRPollSeq) return;
+        const m = document.getElementById("webmailQRModal");
+        if (!m || m.classList.contains("hidden")) {
           stopStandaloneQRPoll();
           return;
         }
@@ -1826,24 +2748,37 @@ async function loadStandaloneQRCode(onSuccessCallback) {
             body: JSON.stringify({ qrsig })
           });
           const cData = await cRes.json();
-          if (cData.code === 0) {
+          if (handled || currentSeq !== standaloneQRPollSeq) return;
+          const mAfter = document.getElementById("webmailQRModal");
+          if (!mAfter || mAfter.classList.contains("hidden")) {
             stopStandaloneQRPoll();
-            closeStandaloneQRModal();
+            return;
+          }
+
+          const isAccountMismatch = !!(cData.message && (cData.message.includes("安全拦截") || cData.message.includes("不一致")));
+
+          if (cData.status === "ok" && cData.code === 0) {
+            handled = true;
+            const cb = (typeof onSuccessCallback === "function") ? onSuccessCallback : pendingStandaloneQRCallback;
+            closeStandaloneQRModal(true);
             // 扫码登录成功，先显示刷新动画并完成状态同步
             const btnHttpStatus = document.getElementById("btnHttpStatus");
             const httpStatusText = document.getElementById("httpStatusText");
             if (btnHttpStatus) btnHttpStatus.className = "status-pill-btn connecting";
-            if (httpStatusText) httpStatusText.innerText = "HTTP通道 正在刷新...";
+            if (httpStatusText) httpStatusText.innerText = "HTTP 刷新中...";
             isHttpConnected = true;
             sessionSkipHttpPrompt = false;
             await loadStatus();
-            showToast("✔ 手机 QQ 扫码登录成功！HTTP 极速通道已激活！");
-            if (typeof onSuccessCallback === "function") {
-              onSuccessCallback();
+            showToast("✔ 扫码登录成功，HTTP 通道已启用");
+            if (typeof cb === "function") {
+              cb();
             }
+            return;
           } else if (cData.code === 67) {
             if (qrTip) qrTip.innerText = "📱 手机 QQ 已扫码，请在手机上点击确认登录";
+            scheduleNext();
           } else if (cData.code === 65) {
+            handled = true;
             stopStandaloneQRPoll();
             if (qrMask) {
               const maskText = document.getElementById("standaloneQRMaskText");
@@ -1851,7 +2786,9 @@ async function loadStandaloneQRCode(onSuccessCallback) {
               qrMask.classList.remove("hidden");
             }
             if (qrTip) qrTip.innerText = "⚠️ 二维码已失效，请点击刷新";
-          } else if (cData.code === -1 || cData.status === "error" || (cData.message && (cData.message.includes("安全拦截") || cData.message.includes("不一致")))) {
+            return;
+          } else if (isAccountMismatch) {
+            handled = true;
             stopStandaloneQRPoll();
             const errMsg = cData.message || "❌ 扫码账号与当前网盘账号不一致！";
             if (qrTip) qrTip.innerText = errMsg;
@@ -1860,15 +2797,33 @@ async function loadStandaloneQRCode(onSuccessCallback) {
               if (maskText) maskText.innerText = "账号不一致，已安全拦截";
               qrMask.classList.remove("hidden");
             }
+            return;
+          } else if (cData.code === -1 || cData.status === "error") {
+            handled = true;
+            stopStandaloneQRPoll();
+            const errMsg = cData.message || "扫码登录失败，请刷新重试";
+            if (qrTip) qrTip.innerText = "⚠️ " + errMsg;
+            if (qrMask) {
+              const maskText = document.getElementById("standaloneQRMaskText");
+              if (maskText) maskText.innerText = "登录失败，请刷新重试";
+              qrMask.classList.remove("hidden");
+            }
+            return;
+          } else {
+            scheduleNext();
           }
         } catch (pollErr) {
           // ignore transient poll error
+          scheduleNext();
         }
-      }, 1800);
+      };
+
+      scheduleNext();
     } else {
-      if (qrTip) qrTip.innerText = "获取二维码失败: " + (data.message || "");
+      if (qrTip) qrTip.innerText = "获取二维码失败: " + (data.message || "未返回有效二维码凭证");
     }
   } catch (err) {
+    if (currentSeq !== standaloneQRPollSeq) return;
     if (qrTip) qrTip.innerText = "网络异常: " + err.message;
   }
 }
@@ -1937,8 +2892,8 @@ let configuredChunkSizeBytes = 52428799;
 // 发起下载任务：无论何时点击、勾选多少，统一放入全局待处理队列排队
 function startWebDownload(f) {
   const taskId = "dl_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7);
-  const cSz = configuredChunkSizeBytes || 52428799;
-  const calcChunks = (f.chunks && f.chunks.length > 0) ? f.chunks.length : Math.max(1, Math.ceil((f.size || 0) / cSz));
+  const existingChunks = f.total_chunks || ((f.chunks && f.chunks.length > 0) ? f.chunks.length : 0);
+  const calcChunks = f.is_dir ? 1 : calcExpectedChunks(f.size, existingChunks);
 
   clientTaskQueue.push({
     id: taskId,
@@ -1970,24 +2925,26 @@ async function processQueueDispatcher() {
 
   try {
     while (true) {
-      // 1. 获取当前活跃的上传与下载任务数
-      const activeUploads = clientTaskQueue.filter(t => t.type === "upload" && t.status === "running");
+      // 1. 获取当前活跃的上传与下载任务数（已下发至后端但暂停的上传同样占槽，防止暂停任务 #1 时自动拉起任务 #2）
+      const activeUploads = clientTaskQueue.filter(t => t.type === "upload" && (t.status === "running" || (t.status === "paused" && !!t.backend_id)));
       const activeDownloads = clientTaskQueue.filter(t => t.type === "download" && t.status === "running");
+      const nextQueuedUpload = clientTaskQueue.find(t => t.type === "upload" && t.status === "queued");
 
-      // 2. 严格受控上限检查
-      // 寻找下一个处于 queued 状态的待执行任务 (FIFO 严格正序)
-      const nextTask = clientTaskQueue.find(t => t.status === "queued");
+      // 2. 跨类型独立并发筛选：
+      // - 上传保持 1 路主传输；当已有 1 个上传任务在跑且上传队列队头恰好是 ZIP 文件夹时，允许提前出队 1 个 ZIP 进入后端预打包流水线
+      // - 避免上传满槽时把排在后面的下载任务队头阻塞（反之亦然）
+      const canDispatchUpload = (t) => {
+        if (activeUploads.length < 1) return true;
+        return activeUploads.length === 1 && t === nextQueuedUpload && !!t.is_zip_folder;
+      };
+      const nextTask = clientTaskQueue.find(t =>
+        t.status === "queued" && (
+          (t.type === "upload" && canDispatchUpload(t)) ||
+          (t.type === "download" && activeDownloads.length < maxDownloadConcurrency) ||
+          (t.type !== "upload" && t.type !== "download")
+        )
+      );
       if (!nextTask) {
-        break; // 队列中已无排队任务，调度器休眠
-      }
-
-      // 如果是上传：若当前已有上传在跑，关闸等待（大文件保持单通道一封一封传）
-      if (nextTask.type === "upload" && activeUploads.length >= maxUploadConcurrency) {
-        break;
-      }
-
-      // 如果是下载：若当前下载已达上限，关闸停止任何新请求，等待某一传输完成关闭才能继续
-      if (nextTask.type === "download" && activeDownloads.length >= maxDownloadConcurrency) {
         break;
       }
 
@@ -2009,13 +2966,166 @@ async function processQueueDispatcher() {
 
 // 任务具体执行器
 async function executeQueueTask(task) {
-  if (task.type === "upload") {
+  if (task.type === "upload" && task.is_zip_folder) {
     task.backend_id = task.id;
     const fd = new FormData();
-    fd.append("file", task.file);
+    fd.append("parent_path", task.parent_path || "/");
+    fd.append("folder_name", task.folder_name || task.file_name);
+    fd.append("task_id", task.id);
+    fd.append("total_raw_size", String(task.total || 0));
+    if (Array.isArray(task.empty_dirs) && task.empty_dirs.length > 0) {
+      fd.append("empty_dirs", JSON.stringify(task.empty_dirs));
+    }
+    const zipItems = task.zip_files || [];
+    for (let i = 0; i < zipItems.length; i++) {
+      const it = zipItems[i];
+      fd.append("rel_path", it.relPath);
+      if (it.file && typeof it.file.lastModified === "number" && it.file.lastModified > 0) {
+        fd.append("file_mtime", String(it.file.lastModified));
+      }
+      fd.append("file", it.file);
+    }
+
+    logWebTransfer(`[ZIP打包上传] 调度出队开始打包并上传文件夹: ${task.folder_name} (共 ${zipItems.length} 个文件)`);
+    const uploadStart = Date.now();
+
+    await new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      task.xhr = xhr;
+      xhr.open("POST", "/api/upload_folder_zip");
+
+      xhr.upload.onprogress = (e) => {
+        if (task.status === "cancelled") return;
+        if (e.lengthComputable && e.total > 0) {
+          if (!task.backend_transferred || task.backend_transferred === 0) {
+            task.loaded = e.loaded;
+            task.total = Math.max(task.total || 0, e.total);
+            task.progress = Math.min(95, Math.round((e.loaded / e.total) * 100));
+            const elapsed = (Date.now() - uploadStart) / 1000;
+            if (elapsed > 0) {
+              task.speed = (e.loaded / (1024 * 1024)) / elapsed;
+            }
+            task.stage = "2/5 本地打包与切片";
+            task.stage_detail = "正在流式传输至本地引擎打包为 ZIP...";
+            renderSideTransferList();
+          }
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const rJson = JSON.parse(xhr.responseText || "{}");
+            if (rJson.status === "cancelled") {
+              task.status = "cancelled";
+              task.zip_files = null;
+              task.xhr = null;
+              renderSideTransferList();
+              processQueueDispatcher();
+              resolve();
+              return;
+            }
+            if (rJson.stage_detail && rJson.stage_detail.includes("重复文件")) {
+              task.is_duplicate = true;
+              task.stage_detail = "目录下重复文件";
+            }
+            if (rJson.zip_size) {
+              task.total = rJson.zip_size;
+              task.size = rJson.zip_size;
+            }
+          } catch (e) {}
+          task.status = "completed";
+          task.progress = 100;
+          task.loaded = task.total;
+          task.speed = 0;
+          task.active_chunks = [];
+          const totalC = Math.max(1, task.total_chunks || 1);
+          task.completed_chunks = [];
+          for (let i = 1; i <= totalC; i++) task.completed_chunks.push(i);
+          task.zip_files = null;
+          task.empty_dirs = null;
+          task.xhr = null;
+          loadFiles(currentPath);
+          logWebTransfer(`✔ [ZIP文件夹上传成功] ${task.folder_name} 已打包加密入库`);
+          showToast(`✔ ZIP 文件夹上传成功: ${task.folder_name}`);
+        } else {
+          task.status = "failed";
+          task.speed = 0;
+          task.stage = "传输失败";
+          if ((!task.failed_chunks || task.failed_chunks.length === 0) && task.active_chunks && task.active_chunks.length > 0) {
+            task.failed_chunks = [...task.active_chunks];
+          }
+          task.active_chunks = [];
+          task.retrying_chunks = [];
+          const errMsg = (xhr.responseText || `HTTP ${xhr.status}`).trim();
+          logWebTransfer(`❌ [ZIP文件夹上传失败] ${task.folder_name} (${xhr.status}): ${errMsg}`);
+          showToast(`❌ ZIP 文件夹上传失败: ${errMsg}`, true);
+        }
+        renderSideTransferList();
+        processQueueDispatcher();
+        resolve();
+      };
+
+      xhr.onabort = () => {
+        logWebTransfer(`[ZIP打包上传] 已由用户主动取消: ${task.folder_name}`);
+        resolve();
+      };
+
+      xhr.onerror = () => {
+        if (task.status === "cancelled") {
+          resolve();
+          return;
+        }
+        task.status = "failed";
+        task.speed = 0;
+        task.stage = "传输失败";
+        if ((!task.failed_chunks || task.failed_chunks.length === 0) && task.active_chunks && task.active_chunks.length > 0) {
+          task.failed_chunks = [...task.active_chunks];
+        }
+        task.active_chunks = [];
+        task.retrying_chunks = [];
+        logWebTransfer(`❌ [ZIP文件夹上传异常] ${task.folder_name} 网络传输异常中断`);
+        showToast(`❌ ZIP 文件夹上传异常: ${task.folder_name}`, true);
+        renderSideTransferList();
+        processQueueDispatcher();
+        resolve();
+      };
+
+      xhr.send(fd);
+    });
+  } else if (task.type === "upload") {
+    task.backend_id = task.id;
+    // 延迟按需截取媒体缩略图：仅在任务真正出队开始上传时提取，避免批量拖入数十个视频时阻塞入队与界面交互
+    if (!task.thumb_base64 && task.file && task.thumb_kind) {
+      task.stage = "1/5 准备缩略图";
+      task.stage_detail = "正在提取本地媒体预览缩略图...";
+      renderSideTransferList();
+      try {
+        if (task.thumb_kind === "video") {
+          task.thumb_base64 = await captureVideoThumbnail(task.file, 384);
+        } else if (task.thumb_kind === "image") {
+          task.thumb_base64 = await captureImageThumbnail(task.file, 384);
+        }
+      } catch (e) {
+        task.thumb_base64 = "";
+      }
+      if (task.status === "cancelled" || !task.file) {
+        task.file = null;
+        task.thumb_base64 = null;
+        renderSideTransferList();
+        processQueueDispatcher();
+        return;
+      }
+    }
+    // 关键顺序：元数据字段置于 file 之前，确保后端 MultipartReader 零磁盘流式直传时先拿到路径与精确体积
+    const fd = new FormData();
     fd.append("virtual_path", task.virtual_path);
     fd.append("task_id", task.id);
+    if (task.file && typeof task.file.size === "number") {
+      fd.append("file_size", String(task.file.size));
+    }
     if (task.thumb_base64) fd.append("thumb_base64", task.thumb_base64);
+    fd.append("file", task.file);
 
     logWebTransfer(`[上传] 调度出队开始传输: ${task.file_name}`);
     const uploadStart = Date.now();
@@ -2028,36 +3138,48 @@ async function executeQueueTask(task) {
       xhr.upload.onprogress = (e) => {
         if (task.status === "cancelled") return;
         if (e.lengthComputable && e.total > 0) {
-          // 在后端切片尚未开始写入云端邮箱时，由本地打包进度真实驱动
-          if (!task.backend_transferred || task.backend_transferred === 0) {
+          // 仅在后端尚未接管上传分片状态前展示本地推流/预处理进度，严禁伪造 completed_chunks 导致未上传分片提前变绿
+          if (!task.backend_transferred && !task.has_backend_chunks) {
             task.loaded = e.loaded;
-            task.total = e.total;
-            task.progress = Math.min(99, Math.round((e.loaded / e.total) * 100));
+            task.total = Math.max(task.size || 0, e.total);
+            task.progress = Math.min(95, Math.round((e.loaded / e.total) * 100));
             const elapsed = (Date.now() - uploadStart) / 1000;
             if (elapsed > 0) {
               task.speed = (e.loaded / (1024 * 1024)) / elapsed;
             }
-            const totalC = task.total_chunks || 1;
-            const doneCount = Math.min(totalC, Math.floor((e.loaded / e.total) * totalC));
+            task.stage = "2/5 本地打包与切片";
+            task.stage_detail = "正在流式发送至本地加密引擎...";
             task.completed_chunks = [];
-            for (let i = 1; i <= doneCount; i++) {
-              task.completed_chunks.push(i);
-            }
-            if (doneCount < totalC) {
-              task.current_chunk = doneCount + 1;
-              task.active_chunks = [doneCount + 1];
-            } else {
-              task.active_chunks = [];
-            }
+            task.active_chunks = [1];
+            task.current_chunk = 1;
             renderSideTransferList();
           }
         }
       };
 
       xhr.onload = () => {
+        if (task.status === "cancelled") {
+          task.file = null;
+          task.thumb_base64 = null;
+          task.xhr = null;
+          renderSideTransferList();
+          processQueueDispatcher();
+          resolve();
+          return;
+        }
         if (xhr.status >= 200 && xhr.status < 300) {
           try {
             const rJson = JSON.parse(xhr.responseText || "{}");
+            if (rJson.status === "cancelled") {
+              task.status = "cancelled";
+              task.file = null;
+              task.thumb_base64 = null;
+              task.xhr = null;
+              renderSideTransferList();
+              processQueueDispatcher();
+              resolve();
+              return;
+            }
             if (rJson.stage_detail && rJson.stage_detail.includes("重复文件")) {
               task.is_duplicate = true;
               task.stage_detail = "目录下重复文件";
@@ -2068,14 +3190,27 @@ async function executeQueueTask(task) {
           task.loaded = task.total;
           task.speed = 0;
           task.active_chunks = [];
+          task.retrying_chunks = [];
+          task.failed_chunks = [];
           const totalC = Math.max(1, task.total_chunks || 1);
           task.completed_chunks = [];
           for (let i = 1; i <= totalC; i++) task.completed_chunks.push(i);
+          // 释放已完成任务对大 File 对象、XHR 及 Base64 缩略图的内存引用
+          task.file = null;
+          task.thumb_base64 = null;
+          task.xhr = null;
           loadFiles(currentPath);
           logWebTransfer(`✔ [上传成功] 文件已成功入库并同步至云端: ${task.file_name}`);
-          showToast(`✔ 文件上传入库成功: ${task.file_name}`);
+          showToast(`✔ 上传完成: ${task.file_name}`);
         } else {
           task.status = "failed";
+          task.speed = 0;
+          task.stage = "传输失败";
+          if ((!task.failed_chunks || task.failed_chunks.length === 0) && task.active_chunks && task.active_chunks.length > 0) {
+            task.failed_chunks = [...task.active_chunks];
+          }
+          task.active_chunks = [];
+          task.retrying_chunks = [];
           const errMsg = (xhr.responseText || `HTTP ${xhr.status}`).trim();
           logWebTransfer(`❌ [上传失败] ${task.file_name} 传输失败 (${xhr.status}): ${errMsg}`);
           showToast(`❌ 文件上传失败: ${errMsg}`, true);
@@ -2096,7 +3231,14 @@ async function executeQueueTask(task) {
           return;
         }
         task.status = "failed";
-        logWebTransfer(`❌ [上传异常] ${task.file_name} 网络传输异常中断 (连接超时或套接字断开)`);
+        task.speed = 0;
+        task.stage = "传输失败";
+        if ((!task.failed_chunks || task.failed_chunks.length === 0) && task.active_chunks && task.active_chunks.length > 0) {
+          task.failed_chunks = [...task.active_chunks];
+        }
+        task.active_chunks = [];
+        task.retrying_chunks = [];
+        logWebTransfer(`❌ 上传中断: ${task.file_name}`);
         showToast(`❌ 上传异常: ${task.file_name}`, true);
         renderSideTransferList();
         processQueueDispatcher();
@@ -2108,10 +3250,15 @@ async function executeQueueTask(task) {
   } else if (task.type === "download") {
     try {
       logWebTransfer(`[下载] 调度出队启动原生流式解密: ${task.file_name}`);
-      const res = await fetch(`/api/fs/download_local?path=${encodeURIComponent(task.virtual_path)}`);
+      const res = await fetch(`/api/fs/download_local?path=${encodeURIComponent(task.virtual_path)}`, { method: "POST" });
       const data = await res.json();
       if (data.status === "ok") {
         task.backend_id = data.task_id;
+        // 若在 download_local 请求在途期间用户已点击取消，立即补发后端取消并防复活
+        if (task.status === "cancelled") {
+          markTaskDismissed(data.task_id);
+          fetch(`/api/tasks/cancel?task_id=${encodeURIComponent(data.task_id)}&reason=user_click`, { method: "POST" }).catch(() => {});
+        }
       } else {
         task.status = "failed";
         const errDetail = data.message || "未知原因";
@@ -2137,7 +3284,7 @@ async function executeQueueTask(task) {
         task.status = "completed";
         task.progress = 100;
         logWebTransfer(`✔ [重构完成] 补录 ${data.repaired_count || 0} 项，清理 ${data.ghost_count || 0} 死条目`);
-        showToast(`✔ 云端对齐完成！补录 ${data.repaired_count || 0} 项，清理 ${data.ghost_count || 0} 项`);
+        showToast(`✔ 对账完成：补录 ${data.repaired_count || 0} 项，清理 ${data.ghost_count || 0} 项`);
         await loadFiles(currentPath);
         await loadStatus();
         renderSideTransferList();
@@ -2203,6 +3350,12 @@ function getStatusSpeedText(item) {
   if (item.is_system) return "🔧 重构中";
 
   if (item.type === "upload") {
+    if (item.stage_detail && item.stage_detail.includes("等待打包槽位")) {
+      return "⏳ 排队等待打包槽位";
+    }
+    if (item.stage_detail && item.stage_detail.includes("等待上一任务")) {
+      return "⏳ 已打包，等待上传";
+    }
     if (item.status !== "completed" && (!item.stage || item.stage === "1/5 扫描与预处理" || item.stage === "2/5 本地打包与切片" || (item.stage_detail && (item.stage_detail.includes("扫描") || item.stage_detail.includes("打包") || item.stage_detail.includes("特征"))))) {
       return `正在打包校验: ${(item.speed || 0).toFixed(1)} MB/s`;
     }
@@ -2218,9 +3371,10 @@ function getStatusSpeedText(item) {
     return `正在流式缓冲: ${(item.speed || 0).toFixed(1)} MB/s`;
   }
   if (item.type === "share_recv") {
-    if (item.stage_detail && item.stage_detail.includes("归档")) return "📬 正在归档入库";
     const doneCnt = (item.completed_chunks || []).length;
     const totCnt = item.total_chunks || 1;
+    if (item.stage_detail && item.stage_detail.includes("索引")) return "📬 正在更新云端索引";
+    if (item.stage_detail && item.stage_detail.includes("归档")) return `📬 正在归档入库 (${doneCnt}/${totCnt})`;
     return `📬 正在接收分享 (${doneCnt}/${totCnt})`;
   }
   return `正在下载: ${(item.speed || 0).toFixed(1)} MB/s`;
@@ -2242,16 +3396,18 @@ function bindCardActions(card, item) {
             t.paused_elapsed_sec = 0;
           }
         } else if (t.status === "paused") {
-          // 用户从暂停点击继续：立即恢复 running 并解冻计时器
-          t.status = "running";
+          // 若该任务尚未下发过后端，恢复为 queued 交回调度器出队；已启动过的则恢复 running 并通知后端
           t.userPausedAt = 0;
           if (t.paused_at) {
             t.total_paused_ms = (t.total_paused_ms || 0) + (Date.now() - t.paused_at);
             t.paused_at = null;
             t.paused_elapsed_sec = null;
           }
-          processQueueDispatcher();
-          if (t.backend_id) {
+          if (!t.backend_id) {
+            t.status = "queued";
+            processQueueDispatcher();
+          } else {
+            t.status = "running";
             await fetch(`/api/tasks/toggle?task_id=${encodeURIComponent(t.backend_id)}`, { method: "POST" });
           }
         } else {
@@ -2279,6 +3435,8 @@ function bindCardActions(card, item) {
       const id = card.dataset.id;
       const t = clientTaskQueue.find(x => x.id === id);
       const backendId = t ? (t.backend_id || t.id) : id;
+      markTaskDismissed(id);
+      markTaskDismissed(backendId);
       try {
         await fetch(`/api/tasks/clear_completed?task_id=${encodeURIComponent(backendId)}`, { method: "POST" });
       } catch (err) {}
@@ -2310,32 +3468,56 @@ function bindCardActions(card, item) {
         }
       }
       const backendId = t ? (t.backend_id || t.id) : id;
+      markTaskDismissed(id);
+      markTaskDismissed(backendId);
       try {
         await fetch(`/api/tasks/cancel?task_id=${encodeURIComponent(backendId)}&reason=user_click`, { method: "POST" });
       } catch (err) {}
       clientTaskQueue = clientTaskQueue.filter(x => x.id !== id);
       renderSideTransferList();
-      showToast("✔ 传输任务已取消，关联临时数据已彻底清除");
+      showToast("✔ 任务已取消");
       processQueueDispatcher();
     };
   }
 
-  // 绑定重试按钮
+  // 绑定重试按钮（先等待旧任务取消完成并签发新唯一 ID，彻底杜绝旧 cancel 误杀新重试或旧轮询回写 failed）
   const btnRetry = card.querySelector(".btn-item-retry");
   if (btnRetry) {
-    btnRetry.onclick = (e) => {
+    btnRetry.onclick = async (e) => {
       e.stopPropagation();
       const id = card.dataset.id;
       const t = clientTaskQueue.find(x => x.id === id);
       if (t) {
-        const backendId = t.backend_id || t.id;
-        fetch(`/api/tasks/cancel?task_id=${encodeURIComponent(backendId)}&reason=user_retry`, { method: "POST" }).catch(() => {});
+        const oldId = t.id;
+        const oldBackendId = t.backend_id || t.id;
+        markTaskDismissed(oldId);
+        markTaskDismissed(oldBackendId);
+        try {
+          await fetch(`/api/tasks/cancel?task_id=${encodeURIComponent(oldBackendId)}&reason=user_retry`, { method: "POST" });
+        } catch (err) {}
+        const prefix = t.is_zip_folder ? "up_zip_" : (t.type === "download" ? "dl_" : "up_");
+        t.id = prefix + Date.now() + "_" + Math.random().toString(36).substring(2, 7);
         t.backend_id = null;
         t.status = "queued";
         t.loaded = 0;
         t.progress = 0;
+        t.speed = 0;
+        t.backend_transferred = 0;
+        t.has_backend_chunks = false;
         t.completed_chunks = [];
         t.active_chunks = [];
+        t.retrying_chunks = [];
+        t.writing_chunks = [];
+        t.failed_chunks = [];
+        t.current_chunk = 0;
+        t.stage = "";
+        t.stage_detail = "";
+        t.start_time = Date.now();
+        t.elapsed_sec = null;
+        t.completed_at = null;
+        t.paused_at = null;
+        t.paused_elapsed_sec = null;
+        t.total_paused_ms = 0;
         renderSideTransferList();
         showToast("已重新加入队列重试传输");
         processQueueDispatcher();
@@ -2348,7 +3530,7 @@ function bindCardActions(card, item) {
   if (btnLocked) {
     btnLocked.onclick = (e) => {
       e.stopPropagation();
-      showToast("⚠️ 当前任务处于系统关键维护阶段，为保障云端数据完整性，暂不支持中途取消。");
+      showToast("⚠️ 当前维护任务暂不支持中途取消");
     };
   }
 }
@@ -2383,12 +3565,15 @@ function renderSideTransferList() {
     }
   });
 
-  // 2. 就地靶向更新卡片，节点常驻稳定，零闪烁
-  displayList.forEach(item => {
-    let card = container.querySelector(`.transfer-item-card[data-id="${item.id}"]`);
+  // 2. 就地靶向更新卡片：循环外单次读取容器宽度消除 Layout Thrashing，新任务按序插入顶部
+  const sharedGridWidth = getGridAvailableWidth();
+  displayList.forEach((item, idx) => {
+    let card = findTransferCardById(container, item.id);
+    const colors = getTaskStatusColor(item);
+    const isVerifyStage = item.stage === "落盘与哈希核验" || Boolean(item.stage_detail && item.stage_detail.includes("核验"));
+    const btnStateKey = `${item.status}|${isVerifyStage ? "verify" : ""}|${item.is_system ? "sys" : ""}`;
 
     if (!card) {
-      // 首次添加卡片 (统一三行信息网格：严格等高 22px，等距 5px，左右列绝对对齐)
       const elapsedSec = Math.floor(getTaskElapsedSec(item));
       const timeStr = formatDuration(elapsedSec);
       const timeLabel = getTaskTimeLabel(item);
@@ -2397,22 +3582,23 @@ function renderSideTransferList() {
       div.className = "transfer-item-card";
       div.dataset.id = item.id;
       div.dataset.status = item.status;
+      div.dataset.btnKey = btnStateKey;
+      const totalC = calcExpectedChunks(item.total || item.size || 0, item.total_chunks);
+      const cols = calculateGridColumns(totalC, sharedGridWidth);
+      const statusStyle = colors.statusColor
+        ? `color: ${colors.statusColor} !important;${colors.statusBold ? " font-weight: 600 !important;" : ""}`
+        : "";
       div.innerHTML = `
         <div class="transfer-item-header">
           <span class="transfer-item-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
         </div>
-        ${(() => {
-          const totalC = Math.max(1, item.total_chunks || 1);
-          const cWidth = getGridAvailableWidth();
-          const cols = calculateGridColumns(totalC, cWidth);
-          return `<div class="transfer-chunk-grid ${totalC === 1 ? 'grid-single' : ''}" style="--grid-cols: ${cols}; grid-template-columns: repeat(${cols}, 1fr) !important;" title="分片状态点阵图 (共 ${totalC} 个分片)">
-            ${renderChunkBlocks(item)}
-          </div>`;
-        })()}
+        <div class="transfer-chunk-grid ${totalC === 1 ? 'grid-single' : ''}" style="--grid-cols: ${cols}; grid-template-columns: repeat(${cols}, 1fr) !important;" title="分片状态点阵图 (共 ${totalC} 个分片)">
+          ${renderChunkBlocks(item)}
+        </div>
         <div class="transfer-info-grid">
           <div class="transfer-info-row row-status">
-            <span class="info-col-left transfer-item-status-speed" style="${item.status === 'completed' ? 'color: #10b981 !important; font-weight: 600 !important;' : ''}">${escapeHtml(getStatusSpeedText(item))}</span>
-            <span class="info-col-right transfer-item-pct" style="font-size: 16px !important; font-weight: 700 !important; color: var(--primary) !important;">${item.progress}%</span>
+            <span class="info-col-left transfer-item-status-speed" style="${statusStyle}">${escapeHtml(getStatusSpeedText(item))}</span>
+            <span class="info-col-right transfer-item-pct" style="font-size: 16px !important; font-weight: 700 !important; color: ${colors.pctColor} !important;">${item.progress}%</span>
           </div>
           <div class="transfer-info-row row-progress">
             <span class="info-col-left transfer-chunk-progress-text">${escapeHtml(getChunkProgressText(item))}</span>
@@ -2424,7 +3610,7 @@ function renderSideTransferList() {
           </div>
         </div>
       `;
-      container.appendChild(div);
+      container.insertBefore(div, container.children[idx] || null);
       bindCardActions(div, item);
       return;
     }
@@ -2434,18 +3620,21 @@ function renderSideTransferList() {
     if (speedEl) {
       const text = getStatusSpeedText(item);
       if (speedEl.innerText !== text) speedEl.innerText = text;
-      if (item.status === "completed") {
-        speedEl.style.setProperty("color", "#10b981", "important");
-        speedEl.style.setProperty("font-weight", "600", "important");
+      if (colors.statusColor) {
+        speedEl.style.setProperty("color", colors.statusColor, "important");
       } else {
         speedEl.style.removeProperty("color");
+      }
+      if (colors.statusBold) {
+        speedEl.style.setProperty("font-weight", "600", "important");
+      } else {
         speedEl.style.removeProperty("font-weight");
       }
     }
 
     const sizeEl = card.querySelector(".transfer-item-size");
     if (sizeEl) {
-      const sizeText = `${formatTransferSize(item.loaded)}/${formatTransferSize(item.total)}`;
+      const sizeText = `${formatTransferSize(item.loaded)} / ${formatTransferSize(item.total)}`;
       if (sizeEl.innerText !== sizeText) sizeEl.innerText = sizeText;
     }
 
@@ -2455,6 +3644,7 @@ function renderSideTransferList() {
       if (pctEl.innerText !== pctText) pctEl.innerText = pctText;
       pctEl.style.setProperty("font-size", "16px", "important");
       pctEl.style.setProperty("font-weight", "700", "important");
+      pctEl.style.setProperty("color", colors.pctColor, "important");
     }
 
     const chunkTextEl = card.querySelector(".transfer-chunk-progress-text");
@@ -2465,11 +3655,12 @@ function renderSideTransferList() {
 
     const gridEl = card.querySelector(".transfer-chunk-grid");
     if (gridEl) {
-      const totalC = Math.max(1, item.total_chunks || 1);
+      const totalC = calcExpectedChunks(item.total || item.size || 0, item.total_chunks);
       const desiredClass = `transfer-chunk-grid ${totalC === 1 ? 'grid-single' : ''}`;
       if (gridEl.className !== desiredClass) gridEl.className = desiredClass;
-      const cWidth = getGridAvailableWidth();
-      const cols = calculateGridColumns(totalC, cWidth);
+      const desiredTitle = `分片状态点阵图 (共 ${totalC} 个分片)`;
+      if (gridEl.title !== desiredTitle) gridEl.title = desiredTitle;
+      const cols = calculateGridColumns(totalC, sharedGridWidth);
       if (totalC > 1) {
         gridEl.style.setProperty("--grid-cols", cols);
         gridEl.style.setProperty("grid-template-columns", `repeat(${cols}, 1fr)`, "important");
@@ -2492,9 +3683,10 @@ function renderSideTransferList() {
       if (timeTag.innerText !== desiredTime) timeTag.innerText = desiredTime;
     }
 
-    const prevStatus = card.dataset.status;
-    if (prevStatus !== item.status) {
+    const prevBtnKey = card.dataset.btnKey || card.dataset.status;
+    if (prevBtnKey !== btnStateKey) {
       card.dataset.status = item.status;
+      card.dataset.btnKey = btnStateKey;
       const btnsGroup = card.querySelector(".transfer-item-btns-group");
       if (btnsGroup) {
         btnsGroup.innerHTML = renderItemActionButtons(item);
@@ -2518,11 +3710,18 @@ function renderSideTransferList() {
 
 // ==================== 批量操作逻辑 ====================
 
-function updateBatchBar() {
+function updateBatchBar(precomputedCurFiles) {
   const group = document.getElementById("batchActionGroup");
   const countTag = document.getElementById("batchCountTag");
   const globalCb = document.getElementById("globalSelectAll");
-  const curFiles = getFilteredAndSortedFiles();
+  const curFiles = Array.isArray(precomputedCurFiles) ? precomputedCurFiles : getFilteredAndSortedFiles();
+
+  // ZIP 文件夹内部只读视图：批量栏仅保留下载与取消，隐藏分享/复制/移动/删除
+  const isZipReadonly = !!(activeZipView && activeZipView.node);
+  ["btnBatchShare", "btnBatchCopy", "btnBatchMove", "btnBatchDelete"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = isZipReadonly ? "none" : "";
+  });
 
   if (group && countTag) {
     if (selectedPaths.size > 0) {
@@ -2548,8 +3747,8 @@ function updateBatchBar() {
 }
 
 async function executeBatchDelete(paths) {
-  showToast(`⏳ 正在向 QQ 邮箱发送物理清除指令 (共 ${paths.length} 项)...`, false);
-  showCloudLoading(true, "正在向 QQ 邮箱发送彻底删除指令并抹除云端切片...", "系统正在全盘匹配关联邮件并执行物理清除 (EXPUNGE)，请稍候");
+  showToast(`⏳ 正在删除 ${paths.length} 项...`, false);
+  showCloudLoading(true, "正在删除云端文件...", "请稍候");
   try {
     const res = await fetch("/api/fs/batch_delete", {
       method: "POST",
@@ -2562,7 +3761,7 @@ async function executeBatchDelete(paths) {
       paths.forEach(p => selectedPaths.delete(p));
       updateBatchBar();
       logWebTransfer(`✔ [删除完成] 成功物理删除 ${paths.length} 项并同步更新主索引`);
-      showToast(`✔ 成功彻底物理删除 ${paths.length} 项！关联切片已抹除，主索引已更新`);
+      showToast(`✔ 已删除 ${paths.length} 项`);
       await loadFiles(currentPath);
       await loadStatus();
     } else {
@@ -2650,6 +3849,7 @@ function updateMoveTargetSummaryText() {
 }
 
 function buildMoveModalPermanentTree(paths) {
+  const myMoveSeq = ++moveTreeSeq;
   const picker = document.getElementById("moveFolderPicker");
   if (!picker) return;
   picker.innerHTML = "";
@@ -2781,8 +3981,9 @@ function buildMoveModalPermanentTree(paths) {
   currentSpaceCard.appendChild(treeBox);
   picker.appendChild(currentSpaceCard);
 
-  // 2. 跨隔离空间物理迁移区域 (按需动态加载并渲染树状层级)
+  // 2. 跨隔离空间物理迁移区域 (按需动态加载并渲染树状层级，带序号防重复追加)
   fetch("/api/folders").then(r => r.json()).then(data => {
+    if (myMoveSeq !== moveTreeSeq) return;
     if (data.status === "ok" && data.folders && data.folders.length > 1) {
       const otherFolders = data.folders.filter(f => !f.is_current);
       if (otherFolders.length > 0) {
@@ -2950,7 +4151,7 @@ function buildMoveModalPermanentTree(paths) {
                   }
                   isLoadedSubDirs = true;
                 } catch (err) {
-                  spaceSubTree.innerHTML = `<div style="font-size:11.5px; color:red; padding:4px;">无法读取该空间子目录: ${err.message}</div>`;
+                  spaceSubTree.innerHTML = `<div style="font-size:11.5px; color:red; padding:4px;">无法读取该空间子目录: ${escapeHtml(err.message)}</div>`;
                 }
               }
               spaceSubTree.style.display = "block";
@@ -2990,9 +4191,16 @@ function buildMoveModalPermanentTree(paths) {
 
 let lastRenderedLogSignature = "";
 
+let isTaskPollRunning = false;
+
 function startTaskPolling() {
-  if (pollingTimer) clearInterval(pollingTimer);
-  pollingTimer = setInterval(async () => {
+  if (pollingTimer) {
+    clearTimeout(pollingTimer);
+    pollingTimer = null;
+  }
+  const pollOnce = async () => {
+    if (isTaskPollRunning) return;
+    isTaskPollRunning = true;
     try {
       const res = await fetch("/api/tasks");
       if (!res.ok) throw new Error("HTTP " + res.status);
@@ -3001,7 +4209,7 @@ function startTaskPolling() {
       backendFailCount = 0;
       if (isBackendOffline) {
         setBackendOfflineUI(false);
-        showToast("✔ 已恢复与 QQMailDrive 本地服务端的连接");
+        showToast("✔ 已恢复服务端连接");
         loadStatus();
         loadFiles(currentPath);
       }
@@ -3010,10 +4218,13 @@ function startTaskPolling() {
       // 实时同步后端传输进度与状态到 clientTaskQueue
       let hasCompleted = false;
       activeTasks.forEach(bt => {
-        // 匹配客户端任务：优先按唯一 task_id 强绑定精确匹配，杜绝同名任务串号劫持与失败死锁
+        if (isTaskRecentlyDismissed(bt.task_id)) {
+          return;
+        }
+        // 匹配客户端任务：优先按唯一 task_id 强绑定精确匹配，回退匹配要求未绑定 backend_id 且虚拟路径精确一致
         let ct = clientTaskQueue.find(t => t.id === bt.task_id || (t.backend_id && t.backend_id === bt.task_id));
         if (!ct && bt.status === "running") {
-          ct = clientTaskQueue.find(t => t.type === bt.type && t.file_name === bt.file_name && t.status === "running");
+          ct = clientTaskQueue.find(t => t.type === bt.type && !t.backend_id && t.virtual_path === bt.virtual_path && t.status === "running");
         }
         if (!ct && (bt.type === "share" || bt.type === "download" || bt.type === "share_recv")) {
           const isRecv = (bt.type === "share_recv" || (bt.type === "download" && bt.stage_detail && bt.stage_detail.includes("收到的文件")));
@@ -3028,6 +4239,11 @@ function startTaskPolling() {
           } else if (bt.type === "upload") {
             displayName = "📤 " + bt.file_name;
           }
+          let parsedStartTime = Date.now();
+          if (bt.created_at) {
+            const t = typeof bt.created_at === "number" ? (bt.created_at > 1e11 ? bt.created_at : bt.created_at * 1000) : new Date(bt.created_at).getTime();
+            if (!isNaN(t) && t > 0) parsedStartTime = t;
+          }
           clientTaskQueue.push({
             id: bt.task_id,
             backend_id: bt.task_id,
@@ -3041,11 +4257,17 @@ function startTaskPolling() {
             progress: Math.round(bt.progress_pct || 0),
             speed: bt.speed_mbs || 0,
             status: bt.status,
+            stage: bt.stage,
+            stage_detail: bt.stage_detail,
+            current_chunk: bt.current_chunk,
             total_chunks: bt.total_chunks,
             completed_chunks: bt.completed_chunks || [],
             writing_chunks: bt.writing_chunks || [],
+            retrying_chunks: bt.retrying_chunks || [],
             active_chunks: bt.active_chunks || [],
-            start_time: Date.now()
+            failed_chunks: bt.failed_chunks || [],
+            start_time: parsedStartTime,
+            completed_at: (bt.status === "completed" || bt.status === "failed") ? Date.now() : null
           });
           if (bt.status === "completed") {
             hasCompleted = true;
@@ -3073,10 +4295,13 @@ function startTaskPolling() {
             status: bt.status,
             stage: bt.stage,
             stage_detail: bt.stage_detail,
+            current_chunk: bt.current_chunk,
             total_chunks: bt.total_chunks,
             completed_chunks: bt.completed_chunks || [],
             writing_chunks: bt.writing_chunks || [],
+            retrying_chunks: bt.retrying_chunks || [],
             active_chunks: bt.active_chunks || [],
+            failed_chunks: bt.failed_chunks || [],
             start_time: parsedStartTime,
             completed_at: isDone ? Date.now() : null
           });
@@ -3096,7 +4321,20 @@ function startTaskPolling() {
             const isRecv = (bt.type === "share_recv" || (bt.type === "download" && bt.stage_detail && bt.stage_detail.includes("收到的文件")));
             ct.type = isRecv ? "share_recv" : bt.type;
           }
-          if (bt.transferred > 0 || bt.status === "completed" || (bt.completed_chunks && bt.completed_chunks.length > 0)) {
+          const backendHasChunks = Boolean(
+            (bt.active_chunks && bt.active_chunks.length > 0) ||
+            (bt.completed_chunks && bt.completed_chunks.length > 0) ||
+            (bt.retrying_chunks && bt.retrying_chunks.length > 0) ||
+            (bt.writing_chunks && bt.writing_chunks.length > 0) ||
+            (bt.failed_chunks && bt.failed_chunks.length > 0) ||
+            bt.transferred > 0 ||
+            bt.status === "completed" ||
+            bt.status === "failed"
+          );
+          if (backendHasChunks) {
+            ct.has_backend_chunks = true;
+          }
+          if (bt.transferred > 0 || bt.status === "completed" || bt.type === "share_recv" || (bt.completed_chunks && bt.completed_chunks.length > 0)) {
             ct.loaded = (bt.status === "completed") ? (bt.total_size || ct.total) : bt.transferred;
             ct.total = bt.total_size || ct.total;
             if (bt.status === "completed") {
@@ -3106,12 +4344,47 @@ function startTaskPolling() {
               ct.progress = Math.min(99, Math.round(bt.progress_pct || 0));
             }
           }
+          // 先快照旧状态再迁移，防止暂停锁定与完成过渡检测全部变成不可达死代码
+          const prevStatus = ct.status;
+          ct.backend_transferred = bt.transferred || 0;
+          ct.speed = bt.speed_mbs || 0;
+          ct.total_chunks = bt.total_chunks || ct.total_chunks;
+          ct.writing_chunks = bt.writing_chunks || [];
+          ct.retrying_chunks = bt.retrying_chunks || [];
+          ct.active_chunks = bt.active_chunks || [];
+          ct.failed_chunks = bt.failed_chunks || [];
+          ct.current_chunk = bt.current_chunk;
+
+          // 若用户刚点击了暂停（3秒内锁定），防止轮询竞态将 paused 冲刷回 running
+          const isUserPausedLock = prevStatus === "paused" && ct.userPausedAt && (Date.now() - ct.userPausedAt < 3000) && bt.status === "running";
+          if (!isUserPausedLock) {
+            if (prevStatus === "paused" && bt.status === "running") {
+              if (ct.paused_at) {
+                ct.total_paused_ms = (ct.total_paused_ms || 0) + (Date.now() - ct.paused_at);
+                ct.paused_at = null;
+                ct.paused_elapsed_sec = null;
+              }
+            } else if (prevStatus !== "paused" && bt.status === "paused") {
+              if (!ct.paused_at) {
+                ct.paused_at = Date.now();
+                ct.paused_elapsed_sec = Math.max(0, (ct.paused_at - (ct.start_time || ct.paused_at) - (ct.total_paused_ms || 0)) / 1000);
+              }
+            }
+            ct.status = bt.status;
+          }
+
           if (bt.status === "completed") {
-            ct.status = "completed";
             ct.progress = 100;
             ct.loaded = ct.total;
-            if (!ct.completed_chunks || ct.completed_chunks.length < (ct.total_chunks || 1)) {
-              const tot = ct.total_chunks || 1;
+            ct.active_chunks = [];
+            ct.writing_chunks = [];
+            ct.retrying_chunks = [];
+            ct.failed_chunks = [];
+            const tot = ct.total_chunks || 1;
+            const btChunks = bt.completed_chunks || [];
+            if (btChunks.length >= tot) {
+              ct.completed_chunks = btChunks;
+            } else {
               const allChunks = [];
               for (let i = 1; i <= tot; i++) allChunks.push(i);
               ct.completed_chunks = allChunks;
@@ -3121,38 +4394,9 @@ function startTaskPolling() {
               ct.completed_at = end;
               ct.elapsed_sec = Math.max(0, (end - (ct.start_time || end) - (ct.total_paused_ms || 0)) / 1000);
             }
-          } else if (bt.status === "running") {
-            ct.status = "running";
-            ct.elapsed_sec = null;
-            ct.completed_at = null;
           } else {
-            ct.status = bt.status;
-          }
-          ct.speed = bt.speed_mbs || 0;
-          ct.total_chunks = bt.total_chunks || ct.total_chunks;
-          ct.completed_chunks = bt.completed_chunks || [];
-          ct.writing_chunks = bt.writing_chunks || [];
-          ct.retrying_chunks = bt.retrying_chunks || [];
-          ct.active_chunks = bt.active_chunks || [];
-          ct.current_chunk = bt.current_chunk;
-
-          // 若用户刚点击了暂停（3秒内锁定），防止轮询竞态将 paused 冲刷回 running
-          const isUserPausedLock = ct.status === "paused" && ct.userPausedAt && (Date.now() - ct.userPausedAt < 3000);
-          if (!isUserPausedLock) {
-            if (ct.status === "paused" && bt.status === "running") {
-              if (ct.paused_at) {
-                ct.total_paused_ms = (ct.total_paused_ms || 0) + (Date.now() - ct.paused_at);
-                ct.paused_at = null;
-                ct.paused_elapsed_sec = null;
-              }
-            } else if (ct.status !== "paused" && bt.status === "paused") {
-              if (!ct.paused_at) {
-                ct.paused_at = Date.now();
-                ct.paused_elapsed_sec = Math.max(0, (ct.paused_at - (ct.start_time || ct.paused_at) - (ct.total_paused_ms || 0)) / 1000);
-              }
-            }
-            ct.status = bt.status;
-            if (bt.status === "running") {
+            ct.completed_chunks = bt.completed_chunks || [];
+            if (ct.status === "running") {
               ct.elapsed_sec = null;
               ct.completed_at = null;
             }
@@ -3164,21 +4408,11 @@ function startTaskPolling() {
               ct.completed_at = end;
               ct.elapsed_sec = Math.max(0, (end - (ct.start_time || end) - (ct.total_paused_ms || 0)) / 1000);
             }
-            if (ct.status !== bt.status) {
-              ct.status = bt.status;
+            if (prevStatus !== bt.status) {
               hasCompleted = true;
-              if (bt.status === "completed") {
-                // 上传成功已在出队响应中通知，此处仅通知后台下载完成，彻底避免重复提示两次
-                if (bt.type === "download") {
-                  showToast(`✔ 文件下载解密完成: ${bt.file_name}`);
-                }
+              if (bt.status === "completed" && bt.type === "download") {
+                showToast(`✔ 下载完成: ${bt.file_name}`);
               }
-            }
-          } else if (bt.status === "paused") {
-            ct.status = "paused";
-            if (!ct.paused_at) {
-              ct.paused_at = Date.now();
-              ct.paused_elapsed_sec = Math.max(0, (ct.paused_at - (ct.start_time || ct.paused_at) - (ct.total_paused_ms || 0)) / 1000);
             }
           }
         }
@@ -3242,8 +4476,15 @@ function startTaskPolling() {
       if (backendFailCount >= 2) {
         setBackendOfflineUI(true);
       }
+    } finally {
+      isTaskPollRunning = false;
+      const hasActive = activeTasks.some(t => t.status === "running" || t.status === "pending") ||
+                        clientTaskQueue.some(t => t.status === "running" || t.status === "queued");
+      const nextInterval = document.hidden ? 2000 : (hasActive ? 450 : 1000);
+      pollingTimer = setTimeout(pollOnce, nextInterval);
     }
-  }, 400);
+  };
+  pollOnce();
 }
 
 function updateTaskDock() {
@@ -3265,6 +4506,40 @@ let currentLogModule = "ALL";
 let logSearchKeyword = "";
 let isLogAutoScroll = true;
 let cachedStructuredLogs = [];
+let logFetchInFlight = false;
+let logFetchPendingForce = false;
+let logFetchPending = false;
+let lastRenderedFilterKey = "";
+let lastRenderedLogCount = 0;
+let lastRenderedTailKey = "";
+
+function buildLogEntryHtml(item) {
+  const lvl = (item.level || "INFO").toUpperCase();
+  const mod = item.module || "SYSTEM";
+  const time = item.time_str || "";
+  const msg = item.message || "";
+
+  let lvlClass = "log-badge-info";
+  let textCol = "#cbd5e1";
+  if (lvl === "DEBUG") { lvlClass = "log-badge-debug"; textCol = "#38bdf8"; }
+  else if (lvl === "WARN") { lvlClass = "log-badge-warn"; textCol = "#fbbf24"; }
+  else if (lvl === "ERROR") { lvlClass = "log-badge-error"; textCol = "#f87171"; }
+  else if (msg.includes("✔") || msg.includes("成功")) { textCol = "#34d399"; }
+
+  // 频控避让提示专属调色：采用醒目但温润舒缓的暖杏橙色 (#fb923c)，既能一眼聚焦识别又不会过度刺眼
+  if (msg.includes("频控避让") || msg.includes("频率控制") || msg.includes("-20003")) {
+    lvlClass = "log-badge-throttle";
+    textCol = "#fb923c";
+  }
+
+  return `
+        <div class="log-entry-row" style="color: ${textCol};">
+          <span style="color: #64748b;">[${escapeHtml(time)}]</span>
+          <span class="log-badge ${lvlClass}">${escapeHtml(lvl)}</span>
+          <span class="log-module-tag">[${escapeHtml(mod)}]</span>
+          <span>${escapeHtml(msg)}</span>
+        </div>`;
+}
 
 // 全量任务统一实时滚屏日志 (四级日志过滤 DEBUG/INFO/WARN/ERROR、模块筛选、关键字实时检索)
 async function updateUnifiedLogs(force = false) {
@@ -3275,6 +4550,13 @@ async function updateUnifiedLogs(force = false) {
   if (!force && drawer && drawer.classList.contains("hidden")) {
     return;
   }
+
+  if (logFetchInFlight) {
+    logFetchPending = true;
+    if (force) logFetchPendingForce = true;
+    return;
+  }
+  logFetchInFlight = true;
 
   try {
     const res = await fetch("/api/logs?format=json&limit=20000");
@@ -3287,24 +4569,27 @@ async function updateUnifiedLogs(force = false) {
     const allEntries = [...serverLogs, ...webClientLogs];
     if (allEntries.length === 0) return;
 
-    // 稳定毫秒级时序排序：基于真实发生时间排序，毫秒或秒相同严格保持原入队顺序，彻底修复时间颠倒错位
-    allEntries.sort((a, b) => {
-      const tA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
-      const tB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
-      if (tA && tB && tA !== tB) {
-        return tA - tB;
+    // 预计算毫秒时间戳后做稳定排序，避免在 comparator 内 O(N log N) 次构造 Date 对象
+    const enriched = allEntries.map((entry, idx) => ({
+      entry,
+      idx,
+      ts: (entry && entry.timestamp) ? (Date.parse(entry.timestamp) || 0) : 0,
+      timeStr: (entry && entry.time_str) || ""
+    }));
+    enriched.sort((a, b) => {
+      if (a.ts && b.ts && a.ts !== b.ts) {
+        return a.ts - b.ts;
       }
-      const sA = a.time_str || "";
-      const sB = b.time_str || "";
-      if (sA !== sB) {
-        return sA.localeCompare(sB);
+      if (a.timeStr !== b.timeStr) {
+        return a.timeStr.localeCompare(b.timeStr);
       }
-      return 0;
+      return a.idx - b.idx;
     });
+    const sortedEntries = enriched.map(x => x.entry);
 
-    cachedStructuredLogs = allEntries;
+    cachedStructuredLogs = sortedEntries;
 
-    let filtered = allEntries;
+    let filtered = sortedEntries;
 
     // 1. 等级过滤
     if (currentLogLevel !== "ALL") {
@@ -3326,7 +4611,10 @@ async function updateUnifiedLogs(force = false) {
       );
     }
 
-    const sig = `${currentLogLevel}_${currentLogModule}_${logSearchKeyword}_${filtered.length}_${filtered[filtered.length - 1]?.message || ""}`;
+    const filterKey = `${currentLogLevel}_${currentLogModule}_${logSearchKeyword}`;
+    const tailEntry = filtered[filtered.length - 1];
+    const tailKey = tailEntry ? `${tailEntry.timestamp || tailEntry.time_str || ""}|${tailEntry.message || ""}` : "";
+    const sig = `${filterKey}_${filtered.length}_${tailKey}`;
     if (!force && sig === lastRenderedLogSignature) {
       return;
     }
@@ -3334,50 +4622,110 @@ async function updateUnifiedLogs(force = false) {
 
     if (filtered.length === 0) {
       consoleEl.innerHTML = `<div style="color: #64748b; padding: 12px;">[筛选无匹配记录] 当前筛选条件下暂无日志条目</div>`;
+      lastRenderedFilterKey = filterKey;
+      lastRenderedLogCount = 0;
+      lastRenderedTailKey = "";
       return;
     }
 
     let renderList = filtered;
-    if (renderList.length > 5000) {
+    const isWindowTruncated = renderList.length > 5000;
+    if (isWindowTruncated) {
       renderList = renderList.slice(renderList.length - 5000);
     }
-    consoleEl.innerHTML = renderList.map(item => {
-      const lvl = (item.level || "INFO").toUpperCase();
-      const mod = item.module || "SYSTEM";
-      const time = item.time_str || "";
-      const msg = item.message || "";
 
-      let lvlClass = "log-badge-info";
-      let textCol = "#cbd5e1";
-      if (lvl === "DEBUG") { lvlClass = "log-badge-debug"; textCol = "#38bdf8"; }
-      else if (lvl === "WARN") { lvlClass = "log-badge-warn"; textCol = "#fbbf24"; }
-      else if (lvl === "ERROR") { lvlClass = "log-badge-error"; textCol = "#f87171"; }
-      else if (msg.includes("✔") || msg.includes("成功")) { textCol = "#34d399"; }
-
-      // 频控避让提示专属调色：采用醒目但温润舒缓的暖杏橙色 (#fb923c)，既能一眼聚焦识别又不会过度刺眼
-      if (msg.includes("频控避让") || msg.includes("频率控制") || msg.includes("-20003")) {
-        lvlClass = "log-badge-throttle";
-        textCol = "#fb923c";
+    // 筛选条件未变且仅在尾部追加新日志时，增量 append 节点以保留用户文本选中状态并避免整树重建
+    const prevTailItem = (!isWindowTruncated && lastRenderedLogCount > 0 && renderList.length > lastRenderedLogCount)
+      ? renderList[lastRenderedLogCount - 1]
+      : null;
+    const prevTailKey = prevTailItem ? `${prevTailItem.timestamp || prevTailItem.time_str || ""}|${prevTailItem.message || ""}` : "";
+    if (!force && !isWindowTruncated && filterKey === lastRenderedFilterKey && lastRenderedLogCount > 0 && prevTailKey === lastRenderedTailKey) {
+      const addedHtml = renderList.slice(lastRenderedLogCount).map(buildLogEntryHtml).join("");
+      if (addedHtml) {
+        consoleEl.insertAdjacentHTML("beforeend", addedHtml);
       }
+    } else {
+      consoleEl.innerHTML = renderList.map(buildLogEntryHtml).join("");
+    }
 
-      return `
-        <div class="log-entry-row" style="color: ${textCol};">
-          <span style="color: #64748b;">[${escapeHtml(time)}]</span>
-          <span class="log-badge ${lvlClass}">${lvl}</span>
-          <span class="log-module-tag">[${escapeHtml(mod)}]</span>
-          <span>${escapeHtml(msg)}</span>
-        </div>`;
-    }).join("");
+    lastRenderedFilterKey = filterKey;
+    lastRenderedLogCount = renderList.length;
+    lastRenderedTailKey = tailKey;
 
     if (isLogAutoScroll) {
       consoleEl.scrollTop = consoleEl.scrollHeight;
     }
-  } catch (e) {}
+  } catch (e) {} finally {
+    logFetchInFlight = false;
+    if (logFetchPending) {
+      const nextForce = logFetchPendingForce;
+      logFetchPending = false;
+      logFetchPendingForce = false;
+      updateUnifiedLogs(nextForce);
+    }
+  }
 }
 
 let currentPreviewNode = null;
+let activePreviewKeyDownHandler = null;
+let activePreviewCleanups = [];
+
+function registerPreviewCleanup(fn) {
+  if (typeof fn === "function") activePreviewCleanups.push(fn);
+}
+
+function closePreviewFn() {
+  if (activePreviewKeyDownHandler) {
+    window.removeEventListener("keydown", activePreviewKeyDownHandler);
+    activePreviewKeyDownHandler = null;
+  }
+  while (activePreviewCleanups.length > 0) {
+    const fn = activePreviewCleanups.pop();
+    try { fn(); } catch (e) {}
+  }
+  const vEl = document.getElementById("previewVideoEl");
+  if (vEl) {
+    try {
+      vEl.pause();
+      vEl.removeAttribute("src");
+      vEl.load();
+    } catch (e) {}
+  }
+  const aEl = document.getElementById("previewAudioEl");
+  if (aEl) {
+    try {
+      aEl.pause();
+      aEl.removeAttribute("src");
+      aEl.load();
+    } catch (e) {}
+  }
+  const modal = document.getElementById("previewModal");
+  if (modal) modal.classList.add("hidden");
+  const container = document.getElementById("previewContainer");
+  if (container) container.innerHTML = "";
+  if (currentPreviewNode) {
+    if (!currentPreviewNode.is_zip_inner) {
+      const pid = "task_prev_" + currentPreviewNode.id;
+      const existingTask = clientTaskQueue.find(x => x.id === pid);
+      if (existingTask && existingTask.status !== "completed") {
+        fetch(`/api/tasks/cancel?task_id=${encodeURIComponent(pid)}&reason=close_preview`, { method: "POST" }).catch(() => {});
+        clientTaskQueue = clientTaskQueue.filter(x => x.id !== pid);
+      }
+      renderSideTransferList();
+    }
+    currentPreviewNode = null;
+    const box = document.getElementById("modalPreviewBox");
+    if (box) box.classList.remove("maximized");
+    const btnMax = document.getElementById("btnModalMaximize");
+    if (btnMax) { btnMax.innerText = "⛶"; btnMax.title = "最大化窗口"; }
+  }
+}
 
 function openPreview(node) {
+  // 切换预览前先彻底释放旧预览的视频流、全局键盘监听与未完成缓冲任务
+  if (currentPreviewNode || activePreviewKeyDownHandler) {
+    closePreviewFn();
+  }
   currentPreviewNode = node;
   const modal = document.getElementById("previewModal");
   const box = document.getElementById("modalPreviewBox");
@@ -3406,6 +4754,10 @@ function openPreview(node) {
   if (btnPrevDl) {
     btnPrevDl.onclick = (e) => {
       e.stopPropagation();
+      if (node.is_zip_inner && node._parentZipNode) {
+        promptDownloadWholeZipFolder(node._parentZipNode, node.name);
+        return;
+      }
       requestWebDownload(node);
     };
   }
@@ -3419,119 +4771,140 @@ function openPreview(node) {
     };
   }
 
-  // 将预览缓冲任务压入左侧传输队列，实时可见缓冲速度与分块进度
-  const prevTaskId = "task_prev_" + node.id;
-  const rawChunkSize = Math.max(1, (configuredChunkSizeBytes || 52428799) - 36);
-  const calcChunks = Math.max(1, Math.ceil(node.size / rawChunkSize));
-  const allChunks = [];
-  for (let i = 1; i <= calcChunks; i++) allChunks.push(i);
+  const isZipInner = !!node.is_zip_inner;
+  const isImagePreview = PREVIEW_IMAGE_RE.test(node.name);
+  const isVideoPreview = PREVIEW_VIDEO_RE.test(node.name);
+  const isAudioPreview = PREVIEW_AUDIO_RE.test(node.name);
+  const isPdfPreview = PREVIEW_PDF_RE.test(node.name);
+  const isTextPreview = PREVIEW_TEXT_RE.test(node.name);
+  const previewUrl = isZipInner
+    ? node._zipPreviewUrl
+    : `/api/preview?path=${encodeURIComponent(node.virtual_path)}`;
 
-  const existingActive = activeTasks.find(bt => (bt.task_id === prevTaskId || bt.virtual_path === node.virtual_path) && bt.status === "completed");
-  let existingClientTask = clientTaskQueue.find(x => x.id === prevTaskId);
+  // 为所有类型预览（图片/音频/PDF/文本/视频）统一注册 Esc 退出，视频分支会覆盖为完整快捷键处理器
+  const defaultPreviewEscHandler = (e) => {
+    if (!modal || modal.classList.contains("hidden")) return;
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
+    if (e.code === "Escape" && !document.fullscreenElement && !document.webkitFullscreenElement) {
+      e.preventDefault();
+      closePreviewFn();
+    }
+  };
+  activePreviewKeyDownHandler = defaultPreviewEscHandler;
+  window.addEventListener("keydown", defaultPreviewEscHandler);
 
-  if (existingActive) {
-    if (existingClientTask) {
-      existingClientTask.status = "completed";
-      existingClientTask.stage = "5/5 完成";
-      existingClientTask.stage_detail = "✔ 本地已完全预载/已下载完毕，可直接离线秒播";
-      existingClientTask.progress = 100;
-      existingClientTask.loaded = node.size;
-      existingClientTask.total = node.size;
-      existingClientTask.total_chunks = calcChunks;
-      existingClientTask.completed_chunks = allChunks;
+  // 普通图片/视频在线流式预览才压入左侧预览缓冲任务（ZIP 内部采用方案 B 局部拉片，不触发整包缓冲任务）
+  if (!isZipInner && (isImagePreview || isVideoPreview)) {
+    const prevTaskId = "task_prev_" + node.id;
+    const rawChunkSize = Math.max(1, (configuredChunkSizeBytes || 52428799) - 36);
+    const calcChunks = Math.max(1, Math.ceil(node.size / rawChunkSize));
+    const allChunks = [];
+    for (let i = 1; i <= calcChunks; i++) allChunks.push(i);
+
+    const existingActive = activeTasks.find(bt => (bt.task_id === prevTaskId || bt.virtual_path === node.virtual_path) && bt.status === "completed");
+    let existingClientTask = clientTaskQueue.find(x => x.id === prevTaskId);
+
+    if (existingActive) {
+      if (existingClientTask) {
+        existingClientTask.status = "completed";
+        existingClientTask.stage = "5/5 完成";
+        existingClientTask.stage_detail = "✔ 本地已缓存，可直接播放";
+        existingClientTask.progress = 100;
+        existingClientTask.loaded = node.size;
+        existingClientTask.total = node.size;
+        existingClientTask.total_chunks = calcChunks;
+        existingClientTask.completed_chunks = allChunks;
+        existingClientTask.speed = 0;
+      } else {
+        clientTaskQueue.push({
+          id: prevTaskId,
+          backend_id: prevTaskId,
+          type: "preview",
+          name: "🎬 " + node.name,
+          file_name: node.name,
+          virtual_path: node.virtual_path,
+          size: node.size,
+          total: node.size,
+          loaded: node.size,
+          progress: 100,
+          speed: 0,
+          status: "completed",
+          stage: "5/5 完成",
+          stage_detail: "✔ 本地已缓存，可直接播放",
+          total_chunks: calcChunks,
+          completed_chunks: allChunks,
+          active_chunks: [],
+          start_time: Date.now(),
+          completed_at: Date.now()
+        });
+      }
+      renderSideTransferList();
+    } else if (existingClientTask) {
+      existingClientTask.status = "running";
+      existingClientTask.elapsed_sec = null;
+      existingClientTask.completed_at = null;
+      existingClientTask.paused_at = null;
+      existingClientTask.paused_elapsed_sec = null;
+      existingClientTask.total_paused_ms = 0;
+      existingClientTask.start_time = Date.now();
+      existingClientTask.name = "🎬 " + node.name + " (在线缓冲)";
+      existingClientTask.stage = "正在缓冲";
+      existingClientTask.stage_detail = "正在连接云端拉取媒体切片...";
+      existingClientTask.active_chunks = [1];
       existingClientTask.speed = 0;
+      renderSideTransferList();
+      startTaskPolling();
     } else {
       clientTaskQueue.push({
         id: prevTaskId,
         backend_id: prevTaskId,
         type: "preview",
-        name: "🎬 " + node.name,
+        name: "🎬 " + node.name + " (在线缓冲)",
         file_name: node.name,
         virtual_path: node.virtual_path,
         size: node.size,
         total: node.size,
-        loaded: node.size,
-        progress: 100,
+        loaded: 0,
+        progress: 0,
         speed: 0,
-        status: "completed",
-        stage: "5/5 完成",
-        stage_detail: "✔ 本地已完全预载/已下载完毕，可直接离线秒播",
+        status: "running",
         total_chunks: calcChunks,
-        completed_chunks: allChunks,
-        active_chunks: [],
-        start_time: Date.now(),
-        completed_at: Date.now()
+        completed_chunks: [],
+        active_chunks: [1],
+        start_time: Date.now()
       });
+      renderSideTransferList();
+      startTaskPolling();
     }
-    renderSideTransferList();
-  } else if (existingClientTask) {
-    existingClientTask.status = "running";
-    existingClientTask.elapsed_sec = null;
-    existingClientTask.completed_at = null;
-    existingClientTask.paused_at = null;
-    existingClientTask.paused_elapsed_sec = null;
-    existingClientTask.total_paused_ms = 0;
-    existingClientTask.start_time = Date.now();
-    existingClientTask.name = "🎬 " + node.name + " (在线缓冲)";
-    existingClientTask.stage = "正在缓冲";
-    existingClientTask.stage_detail = "正在连接云端拉取媒体切片...";
-    existingClientTask.active_chunks = [1];
-    existingClientTask.speed = 0;
-    renderSideTransferList();
-    startTaskPolling();
-  } else {
-    clientTaskQueue.push({
-      id: prevTaskId,
-      backend_id: prevTaskId,
-      type: "preview",
-      name: "🎬 " + node.name + " (在线缓冲)",
-      file_name: node.name,
-      virtual_path: node.virtual_path,
-      size: node.size,
-      total: node.size,
-      loaded: 0,
-      progress: 0,
-      speed: 0,
-      status: "running",
-      total_chunks: calcChunks,
-      completed_chunks: [],
-      active_chunks: [1],
-      start_time: Date.now()
-    });
-    renderSideTransferList();
-    startTaskPolling();
-  }
 
-  const previewUrl = `/api/preview?path=${encodeURIComponent(node.virtual_path)}`;
-
-  // 极速对齐：向后端立即执行一次任务探查，若后端已识别为完整预载文件，立即瞬时切为完成态
-  setTimeout(async () => {
-    try {
-      const res = await fetch("/api/tasks");
-      const list = await res.json();
-      if (Array.isArray(list)) {
-        const bt = list.find(t => t.task_id === prevTaskId || t.virtual_path === node.virtual_path);
-        if (bt && bt.status === "completed") {
-          const ct = clientTaskQueue.find(x => x.id === prevTaskId);
-          if (ct) {
-            ct.status = "completed";
-            ct.progress = 100;
-            ct.loaded = ct.total;
-            ct.speed = 0;
-            ct.completed_chunks = allChunks;
-            ct.stage = bt.stage;
-            ct.stage_detail = bt.stage_detail;
-            renderSideTransferList();
+    setTimeout(async () => {
+      try {
+        const res = await fetch("/api/tasks");
+        const list = await res.json();
+        if (Array.isArray(list)) {
+          const bt = list.find(t => t.task_id === prevTaskId || t.virtual_path === node.virtual_path);
+          if (bt && bt.status === "completed") {
+            const ct = clientTaskQueue.find(x => x.id === prevTaskId);
+            if (ct) {
+              ct.status = "completed";
+              ct.progress = 100;
+              ct.loaded = ct.total;
+              ct.speed = 0;
+              ct.completed_chunks = allChunks;
+              ct.stage = bt.stage;
+              ct.stage_detail = bt.stage_detail;
+              renderSideTransferList();
+            }
           }
         }
-      }
-    } catch (e) {}
-  }, 120);
+      } catch (e) {}
+    }, 120);
+  }
 
-  if (node.name.match(/\.(jpg|jpeg|png|webp|gif|bmp)$/i)) {
+  if (isImagePreview) {
     if (btnHeadPot) btnHeadPot.classList.add("hidden");
     if (btnHeadCopy) btnHeadCopy.classList.add("hidden");
-    const previewThumbSrc = node.thumb_base64 || `/api/thumb?path=${encodeURIComponent(node.virtual_path)}`;
+    const previewThumbSrc = isZipInner ? "" : (sanitizeThumbUrl(node.thumb_base64) || `/api/thumb?path=${encodeURIComponent(node.virtual_path)}`);
     if (previewThumbSrc) {
       container.innerHTML = `
         <div style="position:relative; display:flex; flex-direction:column; align-items:center;">
@@ -3540,21 +4913,38 @@ function openPreview(node) {
         </div>`;
       const fullImg = new Image();
       fullImg.onload = () => {
+        if (currentPreviewNode !== node) return;
         const el = document.getElementById("previewImgEl");
         const hint = document.getElementById("previewLoadingHint");
         if (el) el.src = previewUrl;
         if (hint) hint.innerText = "✔ 原图已流式解密加载完毕";
       };
       fullImg.onerror = () => {
+        if (currentPreviewNode !== node) return;
         const hint = document.getElementById("previewLoadingHint");
         if (hint) hint.innerText = "✔ 当前显示为内置缩略图预览";
       };
       fullImg.src = previewUrl;
     } else {
-      container.innerHTML = `<img src="${previewUrl}" alt="preview" style="max-width:100%; max-height:65vh; border-radius:6px; object-fit:contain;">`;
+      container.innerHTML = `
+        <div style="position:relative; display:flex; flex-direction:column; align-items:center;">
+          <img id="previewImgEl" src="${previewUrl}" alt="preview" style="max-width:100%; max-height:65vh; border-radius:6px; object-fit:contain;">
+          ${isZipInner ? '<div id="previewLoadingHint" style="font-size:12px; color:#94a3b8; margin-top:8px;">⚡ 按需局部拉片加载中...</div>' : ''}
+        </div>`;
+      const imgEl = document.getElementById("previewImgEl");
+      if (imgEl && isZipInner) {
+        imgEl.onload = () => {
+          const hint = document.getElementById("previewLoadingHint");
+          if (hint) hint.innerText = "✔ 已按需局部解密加载完成";
+        };
+        imgEl.onerror = () => {
+          const hint = document.getElementById("previewLoadingHint");
+          if (hint) hint.innerText = "❌ 图片加载失败，可尝试下载整个文件夹查看";
+        };
+      }
     }
-  } else if (node.name.match(/\.(mp4|webm|mov|mkv|avi)$/i)) {
-    const vThumbSrc = node.thumb_base64 || `/api/thumb?path=${encodeURIComponent(node.virtual_path)}`;
+  } else if (isVideoPreview) {
+    const vThumbSrc = isZipInner ? "" : (sanitizeThumbUrl(node.thumb_base64) || `/api/thumb?path=${encodeURIComponent(node.virtual_path)}`);
     const posterAttr = vThumbSrc ? `poster="${vThumbSrc}"` : "";
     const potplayerProtocolUrl = `potplayer://${location.origin}${previewUrl}`;
     const directHttpUrl = `${location.origin}${previewUrl}`;
@@ -3568,7 +4958,7 @@ function openPreview(node) {
         if (v) {
           try { v.pause(); v.removeAttribute("src"); v.load(); } catch (e) {}
         }
-        showToast("✔ 已调起 PotPlayer 边下边播，网页端已自动挂起释放资源");
+        showToast("✔ 已唤起 PotPlayer 播放");
       };
     }
     if (btnHeadCopy) {
@@ -3576,7 +4966,7 @@ function openPreview(node) {
       btnHeadCopy.onclick = () => {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(directHttpUrl).then(() => {
-            showToast("✔ 播放地址已复制！可在 PotPlayer / VLC 中按 Ctrl+U 粘贴播放");
+            showToast("✔ 播放地址已复制，可在 PotPlayer / VLC 中打开");
           }).catch(() => {
             prompt("请手动复制流媒体播放地址：", directHttpUrl);
           });
@@ -3630,7 +5020,7 @@ function openPreview(node) {
                   <option value="1.25" style="background:#1e293b; color:#fff;">1.25x</option>
                   <option value="1.5" style="background:#1e293b; color:#fff;">1.5x</option>
                   <option value="2.0" style="background:#1e293b; color:#fff;">2.0x</option>
-                  <option value="3.0" style="background:#1e293b; color:#fff;">3.0x 极速</option>
+                  <option value="3.0" style="background:#1e293b; color:#fff;">3.0x</option>
                 </select>
               </div>
 
@@ -3768,19 +5158,38 @@ function openPreview(node) {
       });
     }
 
-    // 进度条微米级点击与平滑拖拽跳转
+    // 进度条微米级点击与平滑拖拽跳转（兼容移动端 touchend 读取 changedTouches[0]）
     const calculateSecFromEvent = (e) => {
       const rect = progressWrap.getBoundingClientRect();
       const dur = knownTotalSec > 0 ? knownTotalSec : (vEl.duration || 0);
       if (!dur || rect.width <= 0) return 0;
-      const clientX = (e.clientX !== undefined) ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
+      const touchPt = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+      const clientX = (e.clientX !== undefined) ? e.clientX : (touchPt ? touchPt.clientX : 0);
       const clickX = Math.max(0, Math.min(rect.width, clientX - rect.left));
       const pct = clickX / rect.width;
       return Math.floor(pct * dur);
     };
 
     if (progressWrap) {
+      let activeMoveScrub = null;
+      let activeEndScrub = null;
+      const cleanupScrubListeners = () => {
+        isScrubbing = false;
+        if (activeMoveScrub) {
+          window.removeEventListener("mousemove", activeMoveScrub);
+          window.removeEventListener("touchmove", activeMoveScrub);
+          activeMoveScrub = null;
+        }
+        if (activeEndScrub) {
+          window.removeEventListener("mouseup", activeEndScrub);
+          window.removeEventListener("touchend", activeEndScrub);
+          activeEndScrub = null;
+        }
+      };
+      registerPreviewCleanup(cleanupScrubListeners);
+
       const startScrub = (e) => {
+        cleanupScrubListeners();
         isScrubbing = true;
         progressWrap.classList.add("scrubbing");
         const targetSec = calculateSecFromEvent(e);
@@ -3793,7 +5202,8 @@ function openPreview(node) {
           if (hoverTooltip) {
             hoverTooltip.innerText = formatMediaDuration(s);
             const rect = progressWrap.getBoundingClientRect();
-            const clientX = (me.clientX !== undefined) ? me.clientX : (me.touches && me.touches[0] ? me.touches[0].clientX : 0);
+            const touchPt = (me.touches && me.touches[0]) || (me.changedTouches && me.changedTouches[0]);
+            const clientX = (me.clientX !== undefined) ? me.clientX : (touchPt ? touchPt.clientX : 0);
             const clickX = Math.max(0, Math.min(rect.width, clientX - rect.left));
             hoverTooltip.style.left = (clickX / rect.width * 100) + "%";
             hoverTooltip.style.display = "block";
@@ -3802,13 +5212,10 @@ function openPreview(node) {
 
         const endScrub = (ue) => {
           if (!isScrubbing) return;
-          isScrubbing = false;
+          cleanupScrubListeners();
           progressWrap.classList.remove("scrubbing");
           if (hoverTooltip) hoverTooltip.style.display = "none";
-          window.removeEventListener("mousemove", moveScrub);
-          window.removeEventListener("mouseup", endScrub);
-          window.removeEventListener("touchmove", moveScrub);
-          window.removeEventListener("touchend", endScrub);
+          if (!currentPreviewNode || currentPreviewNode !== node) return;
 
           const finalSec = calculateSecFromEvent(ue);
           if (badgeEl) badgeEl.style.display = "inline-flex";
@@ -3825,6 +5232,8 @@ function openPreview(node) {
           updatePlayedDisplay(finalSec);
         };
 
+        activeMoveScrub = moveScrub;
+        activeEndScrub = endScrub;
         window.addEventListener("mousemove", moveScrub);
         window.addEventListener("mouseup", endScrub);
         window.addEventListener("touchmove", moveScrub);
@@ -3884,7 +5293,7 @@ function openPreview(node) {
     // 全局快捷键支持 (空格暂停/播放，左右方向键微调5秒，上下方向键微调音量，F键全屏，M键静音)
     const onPreviewKeyDown = (e) => {
       if (!modal || modal.classList.contains("hidden")) return;
-      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
 
       const dur = knownTotalSec > 0 ? knownTotalSec : (vEl.duration || 0);
       const curT = (vEl.dataset.transcoding === "1") ? (baseOffsetSec + (vEl.currentTime || 0)) : (vEl.currentTime || 0);
@@ -3915,6 +5324,7 @@ function openPreview(node) {
           break;
         case "ArrowRight":
           e.preventDefault();
+          if (!(dur > 0)) break;
           const fwdSec = Math.min(dur, curT + 5);
           if (vEl.dataset.transcoding === "1") {
             baseOffsetSec = Math.floor(fwdSec);
@@ -3950,11 +5360,16 @@ function openPreview(node) {
           break;
       }
     };
+    if (activePreviewKeyDownHandler) {
+      window.removeEventListener("keydown", activePreviewKeyDownHandler);
+    }
+    activePreviewKeyDownHandler = onPreviewKeyDown;
     window.addEventListener("keydown", onPreviewKeyDown);
 
-    // 控制栏平滑自动隐藏逻辑 (播放中静止 2.5 秒淡出，鼠标移动瞬间浮现)
+    // 控制栏平滑自动隐藏逻辑 (播放中静止 2.5 秒淡出，关闭预览时清理定时器)
     if (pContainer && cBar) {
       let hideTimer = null;
+      registerPreviewCleanup(() => { if (hideTimer) clearTimeout(hideTimer); hideTimer = null; });
       const resetHideTimer = () => {
         cBar.style.opacity = "1";
         clearTimeout(hideTimer);
@@ -3984,7 +5399,7 @@ function openPreview(node) {
             vEl.src = `${previewUrl}&transcode=1&t=${curT}&dur=${knownTotalSec}`;
             vEl.load();
             vEl.play().catch(()=>{});
-            showToast("🎧 检测到杜比/多声道音轨，已自动无缝切入 FFmpeg 实时发声管道！");
+            showToast("🎧 已切换为 FFmpeg 音频转码播放");
           }
         }
         if (!isScrubbing) {
@@ -4037,7 +5452,9 @@ function openPreview(node) {
           if (cpBtn) {
             cpBtn.onclick = () => {
               if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(directHttpUrl).then(() => showToast("✔ 播放直链已复制！可在 PotPlayer / VLC 中按 Ctrl+U 粘贴播放"));
+                navigator.clipboard.writeText(directHttpUrl)
+                  .then(() => showToast("✔ 播放地址已复制，可在 PotPlayer / VLC 中打开"))
+                  .catch(() => prompt("请手动复制流媒体播放地址：", directHttpUrl));
               } else {
                 prompt("请手动复制流媒体播放地址：", directHttpUrl);
               }
@@ -4046,21 +5463,80 @@ function openPreview(node) {
         }
       };
     }
+  } else if (isAudioPreview) {
+    if (btnHeadPot) btnHeadPot.classList.add("hidden");
+    if (btnHeadCopy) btnHeadCopy.classList.add("hidden");
+    container.innerHTML = `
+      <div class="preview-audio-wrap">
+        <div class="preview-audio-icon">🎵</div>
+        <div class="preview-audio-name">${escapeHtml(node.name)}</div>
+        <div style="font-size:12px; color:#94a3b8;">${formatBytes(node.size || 0)}${isZipInner ? " · 按需局部拉片播放" : ""}</div>
+        <audio id="previewAudioEl" class="preview-audio-player" controls autoplay src="${previewUrl}"></audio>
+      </div>`;
+  } else if (isPdfPreview) {
+    if (btnHeadPot) btnHeadPot.classList.add("hidden");
+    if (btnHeadCopy) btnHeadCopy.classList.add("hidden");
+    container.innerHTML = `<iframe class="preview-pdf-frame" src="${previewUrl}#view=FitH" title="${escapeHtml(node.name)}"></iframe>`;
+  } else if (isTextPreview) {
+    if (btnHeadPot) btnHeadPot.classList.add("hidden");
+    if (btnHeadCopy) btnHeadCopy.classList.add("hidden");
+    container.innerHTML = `
+      <div class="preview-text-wrap">
+        <div class="preview-text-bar">
+          <span id="previewTextStatus">⏳ 正在${isZipInner ? "按需局部拉片" : "从云端"}加载文本内容 (${formatBytes(node.size || 0)})...</span>
+          <button type="button" class="btn btn-sm btn-secondary" id="btnCopyPreviewText">📋 复制文本</button>
+        </div>
+        <pre class="preview-text-body" id="previewTextBody">加载中...</pre>
+      </div>`;
+    fetch(previewUrl)
+      .then(async (res) => {
+        if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+        const truncated = res.headers.get("X-QMD-Truncated") === "1";
+        const text = await res.text();
+        if (currentPreviewNode !== node) return;
+        const bodyEl = document.getElementById("previewTextBody");
+        const statusEl = document.getElementById("previewTextStatus");
+        const copyBtn = document.getElementById("btnCopyPreviewText");
+        if (bodyEl) bodyEl.textContent = text;
+        if (statusEl) {
+          statusEl.textContent = truncated
+            ? `⚠️ 文件较大，仅预览前 2MB 内容（完整查看请下载${isZipInner ? "整个文件夹" : "文件"}）`
+            : `✔ 加载完毕 · ${formatBytes(node.size || text.length)}`;
+        }
+        if (copyBtn) {
+          copyBtn.onclick = () => {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(() => showToast("✔ 已复制文本内容")).catch(() => showToast("复制失败", true));
+            }
+          };
+        }
+      })
+      .catch((err) => {
+        if (currentPreviewNode !== node) return;
+        const bodyEl = document.getElementById("previewTextBody");
+        const statusEl = document.getElementById("previewTextStatus");
+        if (statusEl) statusEl.textContent = "❌ 文本预览加载失败";
+        if (bodyEl) bodyEl.textContent = `读取失败: ${err.message}`;
+      });
   } else {
     if (btnHeadPot) btnHeadPot.classList.add("hidden");
     if (btnHeadCopy) btnHeadCopy.classList.add("hidden");
     container.innerHTML = `
       <div style="padding: 40px; text-align: center; color: #fff;">
-        <p style="font-size: 44px; margin-bottom: 12px;">📄</p>
-        <p style="font-weight: 500;">${node.name}</p>
-        <p style="font-size: 13px; color: #94a3b8; margin-top: 6px;">文件大小: ${formatBytes(node.size)}</p>
-        <button class="btn btn-primary" style="margin-top: 18px;" id="btnModalDownload">📥 立即下载此文件到本地</button>
+        <p style="font-size: 44px; margin-bottom: 12px;">${getFileIconByName(node.name)}</p>
+        <p style="font-weight: 500;">${escapeHtml(node.name)}</p>
+        <p style="font-size: 13px; color: #94a3b8; margin-top: 6px;">文件大小: ${formatBytes(node.size || 0)}</p>
+        <button class="btn btn-primary" style="margin-top: 18px;" id="btnModalDownload">📥 ${isZipInner ? "下载整个文件夹" : "立即下载此文件到本地"}</button>
       </div>`;
     const dlBtn = document.getElementById("btnModalDownload");
     if (dlBtn) {
       dlBtn.onclick = () => {
-        modal.classList.add("hidden");
-        requestWebDownload(node);
+        closePreviewFn();
+        if (isZipInner && node._parentZipNode) {
+          promptDownloadWholeZipFolder(node._parentZipNode, node.name);
+        } else {
+          requestWebDownload(node);
+        }
       };
     }
   }
@@ -4077,6 +5553,7 @@ function updateBreadcrumb() {
   rootSpan.innerText = currentSpaceDisplayName;
   rootSpan.title = `点击回到 ${currentSpaceDisplayName} 根目录`;
   rootSpan.onclick = () => {
+    activeZipView = null;
     currentPath = "/";
     searchKeyword = "";
     const searchInput = document.getElementById("searchInput");
@@ -4101,6 +5578,7 @@ function updateBreadcrumb() {
       span.innerText = " / " + p;
       span.dataset.path = buildPath;
       span.onclick = () => {
+        activeZipView = null;
         currentPath = span.dataset.path;
         selectedPaths.clear();
         updateBatchBar();
@@ -4112,17 +5590,65 @@ function updateBreadcrumb() {
       bc.appendChild(span);
     });
   }
+
+  // 若正处于 ZIP 压缩文件夹内部浏览，追加 ZIP 根面包屑及内部子目录路径
+  if (activeZipView && activeZipView.node) {
+    const zipNode = activeZipView.node;
+    const zipRootSpan = document.createElement("span");
+    zipRootSpan.className = "crumb";
+    zipRootSpan.innerHTML = ` / ${escapeHtml(zipNode.name)}<span class="zip-tail-badge">zip</span>`;
+    zipRootSpan.title = `回到压缩文件夹 "${zipNode.name}" 顶层`;
+    zipRootSpan.onclick = () => {
+      activeZipView.innerPath = "";
+      selectedPaths.clear();
+      updateBatchBar();
+      updateBreadcrumb();
+      renderFiles();
+    };
+    bc.appendChild(zipRootSpan);
+
+    if (activeZipView.innerPath) {
+      const innerParts = activeZipView.innerPath.split("/").filter(Boolean);
+      let buildInner = "";
+      innerParts.forEach(seg => {
+        buildInner = buildInner ? (buildInner + "/" + seg) : seg;
+        const targetInner = buildInner;
+        const subSpan = document.createElement("span");
+        subSpan.className = "crumb";
+        subSpan.innerText = " / " + seg;
+        subSpan.onclick = () => {
+          activeZipView.innerPath = targetInner;
+          selectedPaths.clear();
+          updateBatchBar();
+          updateBreadcrumb();
+          renderFiles();
+        };
+        bc.appendChild(subSpan);
+      });
+    }
+  }
 }
 
 // 视频前端原生 Canvas 384px 截帧 (严格防挂起、防不支持编码导致空数据)
 async function captureVideoThumbnail(file, size = 384) {
   return new Promise((resolve) => {
     let resolved = false;
+    let url = "";
+    const video = document.createElement("video");
     const finish = (res) => {
       if (resolved) return;
       resolved = true;
       clearTimeout(timer);
-      try { URL.revokeObjectURL(url); } catch (e) {}
+      video.onloadeddata = null;
+      video.onseeked = null;
+      video.onerror = null;
+      video.onabort = null;
+      try {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      } catch (e) {}
+      try { if (url) URL.revokeObjectURL(url); } catch (e) {}
       resolve(res || "");
     };
 
@@ -4131,13 +5657,11 @@ async function captureVideoThumbnail(file, size = 384) {
       finish("");
     }, 3000);
 
-    const video = document.createElement("video");
     video.preload = "metadata";
     video.muted = true;
     video.playsInline = true;
     video.onerror = () => finish("");
     video.onabort = () => finish("");
-    let url = "";
     try {
       url = URL.createObjectURL(file);
       video.src = url;
@@ -4197,85 +5721,419 @@ async function captureVideoThumbnail(file, size = 384) {
   });
 }
 
-// 图片前端 Canvas 384px 缩略图
+// 图片前端 Canvas 384px 缩略图 (采用 ObjectURL 零 Base64 拷贝解码并附带超时保护)
 async function captureImageThumbnail(file, size = 384) {
   return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement("canvas");
-        let w = img.width;
-        let h = img.height;
-        if (w > h) {
-          if (w > size) {
-            h = Math.round((h * size) / w);
-            w = size;
-          }
-        } else {
-          if (h > size) {
-            w = Math.round((w * size) / h);
-            h = size;
-          }
-        }
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL("image/webp", 0.65));
-      };
-      img.onerror = () => resolve("");
-      img.src = e.target.result;
+    let resolved = false;
+    let url = "";
+    const img = new Image();
+    const finish = (res) => {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      try { if (url) URL.revokeObjectURL(url); } catch (e) {}
+      resolve(res || "");
     };
-    reader.onerror = () => resolve("");
-    reader.readAsDataURL(file);
+
+    const timer = setTimeout(() => finish(""), 3000);
+
+    img.onload = () => {
+      let w = img.naturalWidth || img.width;
+      let h = img.naturalHeight || img.height;
+      if (!w || !h) {
+        finish("");
+        return;
+      }
+      if (w > h) {
+        if (w > size) {
+          h = Math.round((h * size) / w);
+          w = size;
+        }
+      } else {
+        if (h > size) {
+          w = Math.round((w * size) / h);
+          h = size;
+        }
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, w);
+      canvas.height = Math.max(1, h);
+      const ctx = canvas.getContext("2d");
+      try {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL("image/webp", 0.65);
+        finish(dataUrl && dataUrl.length > 60 ? dataUrl : "");
+      } catch (e) {
+        finish("");
+      }
+    };
+    img.onerror = () => finish("");
+
+    try {
+      url = URL.createObjectURL(file);
+      img.src = url;
+    } catch (e) {
+      finish("");
+    }
   });
 }
 
-// 处理文件上传提交：无论何时拖入、拖入多少，全部统一压入全局待执行队列排队
+// 将拖入/选择的文件拆分为：散文件 looseFiles + 按顶层文件夹归组的 topFolders（子文件夹自动归外层顶层文件夹管）
+function parseUploadPayload(files) {
+  const list = Array.from(files || []);
+  const extraTopDirs = Array.isArray(files && files.__qmdTopDirs) ? files.__qmdTopDirs : [];
+  const extraEmptyDirs = Array.isArray(files && files.__qmdEmptyDirs) ? files.__qmdEmptyDirs : [];
+
+  const looseFiles = [];
+  const folderMap = new Map();
+
+  const ensureTopFolder = (name) => {
+    if (!folderMap.has(name)) {
+      folderMap.set(name, { name, files: [], rawFiles: [], emptyDirs: [], totalSize: 0 });
+    }
+    return folderMap.get(name);
+  };
+
+  extraTopDirs.forEach(d => {
+    if (d) ensureTopFolder(d);
+  });
+
+  list.forEach(file => {
+    const rawRel = (file.webkitRelativePath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const slashIdx = rawRel.indexOf("/");
+    if (slashIdx > 0) {
+      const topName = rawRel.slice(0, slashIdx);
+      const innerRel = rawRel.slice(slashIdx + 1);
+      const folder = ensureTopFolder(topName);
+      folder.files.push({ file, relPath: innerRel || file.name });
+      folder.rawFiles.push(file);
+      folder.totalSize += (file.size || 0);
+    } else {
+      looseFiles.push(file);
+    }
+  });
+
+  extraEmptyDirs.forEach(d => {
+    const norm = String(d || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!norm) return;
+    const slashIdx = norm.indexOf("/");
+    if (slashIdx > 0) {
+      const topName = norm.slice(0, slashIdx);
+      const innerDir = norm.slice(slashIdx + 1);
+      const folder = ensureTopFolder(topName);
+      if (innerDir && !folder.emptyDirs.includes(innerDir)) {
+        folder.emptyDirs.push(innerDir);
+      }
+    } else {
+      ensureTopFolder(norm);
+    }
+  });
+
+  return {
+    looseFiles,
+    topFolders: Array.from(folderMap.values())
+  };
+}
+
+// 持久化“记住我的选择”至服务端配置（支持云端漫游）
+async function persistFolderUploadMode(mode) {
+  if (mode !== "zip" && mode !== "normal" && mode !== "ask") return;
+  configuredFolderUploadMode = mode;
+  try {
+    const cfgRes = await fetch("/api/config");
+    if (!cfgRes.ok) return;
+    const cfg = await cfgRes.json();
+    cfg.folder_upload_mode = mode;
+    await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg)
+    });
+  } catch (e) {}
+}
+
+// 单窗逐行独立选择弹窗：支持为每个顶层文件夹分别选择「打包 ZIP」或「普通上传」，并支持「记住我的选择」
+function showFolderUploadModeModal(topFolders) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById("folderUploadModeModal");
+    const rowsEl = document.getElementById("folderModeRows");
+    const batchBar = document.getElementById("folderModeBatchBar");
+    const summaryEl = document.getElementById("folderModeSummary");
+    const btnAllZip = document.getElementById("btnFolderModeAllZip");
+    const btnAllNormal = document.getElementById("btnFolderModeAllNormal");
+    const chkRemember = document.getElementById("chkRememberFolderMode");
+    const rememberWrap = document.getElementById("folderModeRememberWrap");
+    const rememberLabel = document.getElementById("folderModeRememberLabel");
+    const btnConfirm = document.getElementById("btnConfirmFolderMode");
+    const btnCancel = document.getElementById("btnCancelFolderMode");
+    const btnClose = document.getElementById("btnCloseFolderModeModal");
+
+    if (!modal || !rowsEl || !btnConfirm || !btnCancel) {
+      resolve({ choices: topFolders.map(() => "zip"), rememberMode: null });
+      return;
+    }
+
+    // 默认全部推荐打包 ZIP
+    const choices = topFolders.map(() => "zip");
+    const totalFilesCount = topFolders.reduce((acc, f) => acc + f.files.length, 0);
+    const totalBytes = topFolders.reduce((acc, f) => acc + f.totalSize, 0);
+
+    if (batchBar && summaryEl) {
+      if (topFolders.length > 1) {
+        batchBar.classList.remove("hidden");
+        summaryEl.innerText = `共检测到 ${topFolders.length} 个顶层文件夹 (${totalFilesCount} 个文件 · ${formatBytes(totalBytes)})`;
+      } else {
+        batchBar.classList.add("hidden");
+      }
+    }
+
+    const syncRememberState = () => {
+      if (!chkRemember || !rememberWrap || !rememberLabel) return;
+      const allZip = choices.every(c => c === "zip");
+      const allNormal = choices.every(c => c === "normal");
+      if (allZip) {
+        chkRemember.disabled = false;
+        rememberWrap.classList.remove("disabled");
+        rememberLabel.innerText = "记住我的选择（以后默认打包为 ZIP 上传，可在 设置 → 上传 中修改）";
+      } else if (allNormal) {
+        chkRemember.disabled = false;
+        rememberWrap.classList.remove("disabled");
+        rememberLabel.innerText = "记住我的选择（以后默认逐文件普通上传，可在 设置 → 上传 中修改）";
+      } else {
+        chkRemember.checked = false;
+        chkRemember.disabled = true;
+        rememberWrap.classList.add("disabled");
+        rememberLabel.innerText = "当前各文件夹选择不同，暂不设为全局默认（全部设为同一种方式后可勾选记住）";
+      }
+    };
+
+    const renderRows = () => {
+      rowsEl.innerHTML = "";
+      topFolders.forEach((folder, idx) => {
+        const mode = choices[idx];
+        const row = document.createElement("div");
+        row.className = "folder-mode-row";
+        row.innerHTML = `
+          <div class="folder-mode-info">
+            <span class="folder-mode-icon">📁</span>
+            <div class="folder-mode-meta">
+              <div class="folder-mode-name" title="${escapeHtml(folder.name)}">${escapeHtml(folder.name)}</div>
+              <div class="folder-mode-stats">${folder.files.length} 个文件 · ${formatBytes(folder.totalSize)}</div>
+            </div>
+          </div>
+          <div class="mode-seg-group">
+            <button type="button" class="mode-seg-btn ${mode === "zip" ? "active-zip" : ""}" data-mode="zip">🗜️ 打包 ZIP</button>
+            <button type="button" class="mode-seg-btn ${mode === "normal" ? "active-normal" : ""}" data-mode="normal">📁 普通上传</button>
+          </div>
+        `;
+        row.querySelectorAll(".mode-seg-btn").forEach(btn => {
+          btn.onclick = () => {
+            choices[idx] = btn.dataset.mode;
+            renderRows();
+            syncRememberState();
+          };
+        });
+        rowsEl.appendChild(row);
+      });
+    };
+
+    if (chkRemember) chkRemember.checked = false;
+    renderRows();
+    syncRememberState();
+
+    if (btnAllZip) {
+      btnAllZip.onclick = () => {
+        for (let i = 0; i < choices.length; i++) choices[i] = "zip";
+        renderRows();
+        syncRememberState();
+      };
+    }
+    if (btnAllNormal) {
+      btnAllNormal.onclick = () => {
+        for (let i = 0; i < choices.length; i++) choices[i] = "normal";
+        renderRows();
+        syncRememberState();
+      };
+    }
+
+    const cleanup = () => {
+      modal.classList.add("hidden");
+      btnConfirm.onclick = null;
+      btnCancel.onclick = null;
+      if (btnClose) btnClose.onclick = null;
+      if (btnAllZip) btnAllZip.onclick = null;
+      if (btnAllNormal) btnAllNormal.onclick = null;
+      document.removeEventListener("keydown", onKey);
+    };
+
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        cleanup();
+        resolve(null);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+
+    btnCancel.onclick = () => { cleanup(); resolve(null); };
+    if (btnClose) btnClose.onclick = () => { cleanup(); resolve(null); };
+    btnConfirm.onclick = () => {
+      let rememberMode = null;
+      if (chkRemember && !chkRemember.disabled && chkRemember.checked) {
+        rememberMode = choices[0];
+      }
+      cleanup();
+      resolve({ choices: choices.slice(), rememberMode });
+    };
+
+    modal.classList.remove("hidden");
+  });
+}
+
+function enqueueZipFolderUploads(zipFolders, targetDirSnapshot) {
+  if (!zipFolders || zipFolders.length === 0) return;
+  const baseDir = (targetDirSnapshot !== undefined ? targetDirSnapshot : currentPath) || "/";
+
+  for (const folder of zipFolders) {
+    const taskId = "up_zip_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7);
+    const estChunks = calcExpectedChunks(folder.totalSize || 1, 0);
+    const targetVPath = (baseDir === "/" ? "" : baseDir) + "/" + folder.name;
+
+    clientTaskQueue.push({
+      id: taskId,
+      backend_id: null,
+      type: "upload",
+      is_zip_folder: true,
+      name: `🗜️ ${folder.name} [zip]`,
+      file_name: folder.name,
+      folder_name: folder.name,
+      parent_path: baseDir,
+      virtual_path: targetVPath,
+      zip_files: folder.files,
+      empty_dirs: folder.emptyDirs || [],
+      size: folder.totalSize,
+      total: folder.totalSize,
+      total_chunks: estChunks,
+      loaded: 0,
+      progress: 0,
+      speed: 0,
+      status: "queued",
+      start_time: Date.now()
+    });
+  }
+
+  showToast(`已加入 ${zipFolders.length} 个 ZIP 上传任务`);
+  renderSideTransferList();
+  startTaskPolling();
+  processQueueDispatcher();
+}
+
+// 处理文件与文件夹上传提交：在入口即快照目标目录 currentPath，防止异步弹窗/提取缩略图期间切目录导致批次分裂
 async function handleFilesUpload(files) {
   if (!isConfiguredState) {
-    showToast("请先完成首次配置并连入 QQ 邮箱！", true);
+    showToast("请先配置 QQ 邮箱", true);
     document.getElementById("firstRunModal").classList.remove("hidden");
     return;
   }
 
-  const fileListSnapshot = Array.from(files || []);
-  if (fileListSnapshot.length === 0) return;
+  if (activeZipView && activeZipView.node) {
+    showToast("⚠️ ZIP 只读视图不支持上传，请先返回上级", true);
+    return;
+  }
+
+  const targetDirSnapshot = currentPath || "/";
+
+  const { looseFiles, topFolders } = parseUploadPayload(files);
+  if (looseFiles.length === 0 && topFolders.length === 0) return;
+
+  // 若包含顶层文件夹，根据设置决定静默执行或弹出单窗逐行独立选择
+  let zipFolders = [];
+  let normalFolderFiles = [];
+  let normalEmptyDirs = [];
+  if (topFolders.length > 0) {
+    if (configuredFolderUploadMode === "zip") {
+      zipFolders = topFolders;
+    } else if (configuredFolderUploadMode === "normal") {
+      topFolders.forEach(tf => {
+        normalFolderFiles = normalFolderFiles.concat(tf.rawFiles);
+        if (tf.rawFiles.length === 0 && tf.name) normalEmptyDirs.push(tf.name);
+      });
+    } else {
+      const res = await showFolderUploadModeModal(topFolders);
+      if (!res) return; // 用户取消
+      if (res.rememberMode) {
+        persistFolderUploadMode(res.rememberMode);
+      }
+      topFolders.forEach((tf, idx) => {
+        if (res.choices[idx] === "zip") {
+          zipFolders.push(tf);
+        } else {
+          normalFolderFiles = normalFolderFiles.concat(tf.rawFiles);
+          if (tf.rawFiles.length === 0 && tf.name) normalEmptyDirs.push(tf.name);
+        }
+      });
+    }
+  }
+
+  const allNormalFiles = looseFiles.concat(normalFolderFiles);
+  if (allNormalFiles.length === 0 && zipFolders.length === 0 && normalEmptyDirs.length === 0) return;
+
+  // 若普通上传模式下包含空文件夹，先创建空目录节点
+  if (normalEmptyDirs.length > 0) {
+    for (const dirName of normalEmptyDirs) {
+      const dirPath = (targetDirSnapshot === "/" ? "" : targetDirSnapshot) + "/" + dirName;
+      try {
+        await fetch(`/api/fs/mkdir?path=${encodeURIComponent(dirPath)}`, { method: "POST" });
+      } catch (e) {}
+    }
+    loadFiles(currentPath);
+    if (allNormalFiles.length === 0 && zipFolders.length === 0) {
+      showToast(`✔ 已创建 ${normalEmptyDirs.length} 个空文件夹`);
+      return;
+    }
+  }
 
   // 极速提速引导：若 HTTP 未连接且用户未在本次运行期间选择“暂不登录”，引导扫码开启 HTTP 协同加速；点“暂不登录”则保底纯走 IMAP
   checkSpeedupChannel(() => {
-    doActualFilesUpload(fileListSnapshot);
+    if (allNormalFiles.length > 0) {
+      doActualFilesUpload(allNormalFiles, targetDirSnapshot);
+    }
+    if (zipFolders.length > 0) {
+      enqueueZipFolderUploads(zipFolders, targetDirSnapshot);
+    }
   });
 }
 
-async function doActualFilesUpload(fileListSnapshot) {
+async function doActualFilesUpload(fileListSnapshot, targetDirSnapshot) {
+  const baseDir = (targetDirSnapshot !== undefined ? targetDirSnapshot : currentPath) || "/";
   for (let i = 0; i < fileListSnapshot.length; i++) {
     const file = fileListSnapshot[i];
     const relPath = file.webkitRelativePath || file.name;
-    const targetVPath = (currentPath === "/" ? "" : currentPath) + "/" + relPath;
+    const targetVPath = (baseDir === "/" ? "" : baseDir) + "/" + relPath;
 
     // 核心优化：若队列中已存在同名且处于 failed/cancelled 的旧任务，立即平滑移除并清理后端，杜绝串号污染
     const oldFailedIdx = clientTaskQueue.findIndex(t => t.type === "upload" && t.file_name === file.name && (t.status === "failed" || t.status === "cancelled"));
     if (oldFailedIdx !== -1) {
       const oldTask = clientTaskQueue[oldFailedIdx];
-      const oldCard = document.querySelector(`.transfer-item-card[data-id="${oldTask.id}"]`);
+      const oldCard = findTransferCardById(document, oldTask.id);
       if (oldCard) oldCard.remove();
       const oldBackendId = oldTask.backend_id || oldTask.id;
+      markTaskDismissed(oldTask.id);
+      markTaskDismissed(oldBackendId);
       fetch(`/api/tasks/cancel?task_id=${encodeURIComponent(oldBackendId)}&reason=reupload`, { method: "POST" }).catch(() => {});
       clientTaskQueue.splice(oldFailedIdx, 1);
     }
 
-    let thumb = "";
+    let thumbKind = "";
     if (file.type.startsWith("video/") || file.name.match(/\.(mp4|mkv|mov|avi|webm|flv|wmv)$/i)) {
-      thumb = await captureVideoThumbnail(file, 384);
+      thumbKind = "video";
     } else if (file.type.startsWith("image/") || file.name.match(/\.(jpg|jpeg|png|webp|gif|bmp)$/i)) {
-      thumb = await captureImageThumbnail(file, 384);
+      thumbKind = "image";
     }
 
     const taskId = "up_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7);
-    const cSz = configuredChunkSizeBytes || 52428799;
-    const calcChunks = Math.max(1, Math.ceil(file.size / cSz));
+    const calcChunks = calcExpectedChunks(file.size, 0);
     clientTaskQueue.push({
       id: taskId,
       backend_id: null,
@@ -4284,7 +6142,8 @@ async function doActualFilesUpload(fileListSnapshot) {
       file_name: file.name,
       file: file,
       virtual_path: targetVPath,
-      thumb_base64: thumb,
+      thumb_base64: "",
+      thumb_kind: thumbKind,
       size: file.size,
       total: file.size,
       total_chunks: calcChunks,
@@ -4310,7 +6169,7 @@ function bindEvents() {
   if (btnCreateSpaceQuick) {
     btnCreateSpaceQuick.onclick = async () => {
       if (!isConfiguredState) {
-        showToast("请先完成首次配置并连入 QQ 邮箱！", true);
+        showToast("请先配置 QQ 邮箱", true);
         return;
       }
       const folderName = await showInputPrompt({
@@ -4328,7 +6187,7 @@ function bindEvents() {
         });
         const data = await res.json();
         if (data.status === "ok") {
-          showToast(`✔ 成功创建新隔离空间 [${folderName.trim()}]！`);
+          showToast(`✔ 已创建空间 [${folderName.trim()}]`);
           await loadIsolatedSpaces();
         } else {
           showToast(`❌ 创建空间失败: ${data.message || ""}`, true);
@@ -4352,7 +6211,15 @@ function bindEvents() {
     }
   });
   window.addEventListener("scroll", () => closeContextMenu(), true);
-  window.addEventListener("resize", () => { closeContextMenu(); renderSideTransferList(); });
+  let sideTransferRenderRaf = 0;
+  const scheduleSideTransferListRender = () => {
+    if (sideTransferRenderRaf) return;
+    sideTransferRenderRaf = requestAnimationFrame(() => {
+      sideTransferRenderRaf = 0;
+      renderSideTransferList();
+    });
+  };
+  window.addEventListener("resize", () => { closeContextMenu(); scheduleSideTransferListRender(); });
 
   // 绑定右键菜单操作项
   const ctxDownload = document.getElementById("ctxDownload");
@@ -4360,6 +6227,10 @@ function bindEvents() {
     ctxDownload.onclick = (e) => {
       e.stopPropagation();
       closeContextMenu();
+      if (activeZipView && activeZipView.node) {
+        promptDownloadWholeZipFolder(activeZipView.node, selectedPaths.size > 1 ? `已选 ${selectedPaths.size} 项` : (contextMenuTarget ? contextMenuTarget.name : ""));
+        return;
+      }
       if (selectedPaths.size > 1) {
         document.getElementById("btnBatchDownload").click();
       } else if (contextMenuTarget) {
@@ -4372,6 +6243,7 @@ function bindEvents() {
   if (ctxCopy) {
     ctxCopy.onclick = (e) => {
       e.stopPropagation();
+      if (ctxCopy.classList.contains("disabled") || (activeZipView && activeZipView.node)) return;
       closeContextMenu();
       if (selectedPaths.size > 1) {
         const btnBC = document.getElementById("btnBatchCopy");
@@ -4387,6 +6259,7 @@ function bindEvents() {
   if (ctxMove) {
     ctxMove.onclick = (e) => {
       e.stopPropagation();
+      if (ctxMove.classList.contains("disabled") || (activeZipView && activeZipView.node)) return;
       closeContextMenu();
       if (selectedPaths.size > 1) {
         document.getElementById("btnBatchMove").click();
@@ -4400,6 +6273,7 @@ function bindEvents() {
   if (ctxRename) {
     ctxRename.onclick = async (e) => {
       e.stopPropagation();
+      if (ctxRename.classList.contains("disabled") || (activeZipView && activeZipView.node)) return;
       closeContextMenu();
       if (contextMenuTarget && selectedPaths.size <= 1) {
         const f = contextMenuTarget;
@@ -4423,6 +6297,8 @@ function bindEvents() {
             const res = await fetch("/api/fs/rename", { method: "POST", body: fd });
             const data = await res.json();
             if (data.status === "ok") {
+              selectedPaths.delete(f.virtual_path);
+              updateBatchBar();
               logWebTransfer(`✔ [重命名成功] 成功将 "${f.name}" 更名为 "${newName.trim()}"`);
               showToast("✔ 重命名成功");
               loadFiles(currentPath);
@@ -4443,16 +6319,17 @@ function bindEvents() {
   if (ctxDelete) {
     ctxDelete.onclick = async (e) => {
       e.stopPropagation();
+      if (ctxDelete.classList.contains("disabled") || (activeZipView && activeZipView.node)) return;
       closeContextMenu();
       if (selectedPaths.size > 1) {
         document.getElementById("btnBatchDelete").click();
       } else if (contextMenuTarget) {
         const f = contextMenuTarget;
         const confirmed = await showConfirmDialog({
-          title: "🗑️ 彻底删除确认",
-          desc: `确定要彻底物理删除 "${f.name}" 吗？此操作将立即从 QQ 邮箱云端彻底清除对应的分片邮件，不可恢复！`,
+          title: "🗑️ 删除确认",
+          message: `确定永久删除 "${f.name}"？不可恢复。`,
           confirmText: "彻底删除",
-          confirmClass: "btn-danger"
+          isDanger: true
         });
         if (confirmed) {
           const fd = new FormData();
@@ -4461,7 +6338,14 @@ function bindEvents() {
             const res = await fetch("/api/fs/delete", { method: "POST", body: fd });
             const data = await res.json();
             if (data.status === "ok") {
-              showToast("✔ 文件已彻底从云端删除");
+              selectedPaths.delete(f.virtual_path);
+              if (f.is_dir) {
+                for (const sp of Array.from(selectedPaths)) {
+                  if (sp.startsWith(f.virtual_path + "/")) selectedPaths.delete(sp);
+                }
+              }
+              updateBatchBar();
+              showToast("✔ 已删除");
               loadFiles(currentPath);
             } else {
               showToast("❌ 删除失败: " + (data.message || ""), true);
@@ -4485,12 +6369,13 @@ function bindEvents() {
 
     let startY = 0;
     let startH = 0;
+    let latestLogH = null;
 
     const onLogDrawerMouseMove = (e) => {
       const dy = startY - e.clientY;
       const newH = Math.max(120, Math.min(window.innerHeight * 0.85, startH + dy));
+      latestLogH = Math.round(newH);
       logDrawer.style.height = newH + "px";
-      localStorage.setItem("log_drawer_height", Math.round(newH));
     };
 
     const onLogDrawerMouseUp = () => {
@@ -4499,6 +6384,9 @@ function bindEvents() {
       document.body.style.userSelect = "";
       document.removeEventListener("mousemove", onLogDrawerMouseMove);
       document.removeEventListener("mouseup", onLogDrawerMouseUp);
+      if (latestLogH !== null) {
+        try { localStorage.setItem("log_drawer_height", latestLogH); } catch (e) {}
+      }
     };
 
     logDrawerResizer.onmousedown = (e) => {
@@ -4527,13 +6415,14 @@ function bindEvents() {
 
     let startX = 0;
     let startW = 0;
+    let latestSidebarW = null;
 
     const onSidebarMouseMove = (e) => {
       const dx = e.clientX - startX;
       const newW = Math.max(250, Math.min(window.innerWidth * 0.6, Math.min(750, startW + dx)));
+      latestSidebarW = Math.round(newW);
       sidebar.style.width = newW + "px";
-      localStorage.setItem("sidebar_width", Math.round(newW));
-      renderSideTransferList();
+      scheduleSideTransferListRender();
     };
 
     const onSidebarMouseUp = () => {
@@ -4542,6 +6431,9 @@ function bindEvents() {
       document.body.style.userSelect = "";
       document.removeEventListener("mousemove", onSidebarMouseMove);
       document.removeEventListener("mouseup", onSidebarMouseUp);
+      if (latestSidebarW !== null) {
+        try { localStorage.setItem("sidebar_width", latestSidebarW); } catch (e) {}
+      }
       renderSideTransferList();
     };
 
@@ -4568,18 +6460,22 @@ function bindEvents() {
 
     let startY = 0;
     let startH = 0;
+    let latestPanelH = null;
 
     const onMouseMove = (e) => {
       const dy = startY - e.clientY;
       const newH = Math.max(160, Math.min(window.innerHeight * 0.8, startH + dy));
+      latestPanelH = Math.round(newH);
       panel.style.height = newH + "px";
-      localStorage.setItem("side_queue_panel_height", Math.round(newH));
     };
 
     const onMouseUp = () => {
       resizer.classList.remove("dragging");
       document.removeEventListener("mousemove", onMouseMove);
       document.removeEventListener("mouseup", onMouseUp);
+      if (latestPanelH !== null) {
+        try { localStorage.setItem("side_queue_panel_height", latestPanelH); } catch (e) {}
+      }
     };
 
     resizer.onmousedown = (e) => {
@@ -4609,7 +6505,7 @@ function bindEvents() {
       fileContainer.classList.remove("dragover");
       if (e.dataTransfer) {
         const files = await extractFilesFromDataTransfer(e.dataTransfer);
-        if (files && files.length > 0) {
+        if (files && (files.length > 0 || (files.__qmdTopDirs && files.__qmdTopDirs.length > 0))) {
           handleFilesUpload(files);
         }
       }
@@ -4729,12 +6625,16 @@ function bindEvents() {
     };
   });
 
-  // 绑定日志搜索框
+  // 绑定日志搜索框（防抖 200ms，避免每次击键拉取 2 万条 JSON 重建 DOM）
   const logSearchInput = document.getElementById("logSearchInput");
   if (logSearchInput) {
+    let logSearchTimer = null;
     logSearchInput.oninput = (e) => {
       logSearchKeyword = (e.target.value || "").trim();
-      updateUnifiedLogs(true);
+      if (logSearchTimer) clearTimeout(logSearchTimer);
+      logSearchTimer = setTimeout(() => {
+        updateUnifiedLogs(true);
+      }, 200);
     };
   }
 
@@ -4758,7 +6658,7 @@ function bindEvents() {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      showToast("✔ 已成功导出系统日志文本");
+      showToast("✔ 已导出日志");
     };
   }
 
@@ -4772,6 +6672,9 @@ function bindEvents() {
       const consoleEl = document.getElementById("logConsole");
       if (consoleEl) consoleEl.innerHTML = `<div style="color: #64748b; padding: 12px;">[已清屏] 屏幕日志已清空，等待新日志输出...</div>`;
       lastRenderedLogSignature = "";
+      lastRenderedFilterKey = "";
+      lastRenderedLogCount = 0;
+      lastRenderedTailKey = "";
       showToast("已清空系统日志缓存");
     };
   }
@@ -4793,7 +6696,8 @@ function bindEvents() {
       activeTasks.forEach(t => { if (t.status === "paused") t.status = "running"; });
       clientTaskQueue.forEach(t => {
         if (t.status === "paused") {
-          t.status = "running";
+          t.status = t.backend_id ? "running" : "queued";
+          t.userPausedAt = 0;
           if (t.paused_at) {
             t.total_paused_ms = (t.total_paused_ms || 0) + (Date.now() - t.paused_at);
             t.paused_at = null;
@@ -4802,6 +6706,7 @@ function bindEvents() {
         }
       });
       renderSideTransferList();
+      processQueueDispatcher();
       showToast("已启动全部传输任务");
     };
   }
@@ -4809,14 +6714,19 @@ function bindEvents() {
   const btnPauseAll = document.getElementById("btnPauseAll");
   if (btnPauseAll) {
     btnPauseAll.onclick = async () => {
-      await fetch("/api/tasks/pause_all", { method: "POST" });
+      try {
+        await fetch("/api/tasks/pause_all", { method: "POST" });
+      } catch (e) {}
+      const nowTs = Date.now();
       activeTasks.forEach(t => { if (t.status === "running") t.status = "paused"; });
       clientTaskQueue.forEach(t => {
-        if (t.status === "running") {
+        if (t.status === "running" || t.status === "queued") {
+          const wasQueued = (t.status === "queued");
           t.status = "paused";
+          t.userPausedAt = nowTs;
           if (!t.paused_at) {
-            t.paused_at = Date.now();
-            t.paused_elapsed_sec = Math.max(0, (t.paused_at - (t.start_time || t.paused_at) - (t.total_paused_ms || 0)) / 1000);
+            t.paused_at = nowTs;
+            t.paused_elapsed_sec = wasQueued ? 0 : Math.max(0, (t.paused_at - (t.start_time || t.paused_at) - (t.total_paused_ms || 0)) / 1000);
           }
         }
       });
@@ -4825,32 +6735,6 @@ function bindEvents() {
     };
   }
 
-  const closePreviewFn = () => {
-    const vEl = document.getElementById("previewVideoEl");
-    if (vEl) {
-      try {
-        vEl.pause();
-        vEl.removeAttribute("src");
-        vEl.load();
-      } catch (e) {}
-    }
-    document.getElementById("previewModal").classList.add("hidden");
-    document.getElementById("previewContainer").innerHTML = "";
-    if (currentPreviewNode) {
-      const pid = "task_prev_" + currentPreviewNode.id;
-      const existingTask = clientTaskQueue.find(x => x.id === pid);
-      if (existingTask && existingTask.status !== "completed") {
-        fetch(`/api/tasks/cancel?task_id=${encodeURIComponent(pid)}&reason=close_preview`, { method: "POST" }).catch(()=>{});
-        clientTaskQueue = clientTaskQueue.filter(x => x.id !== pid);
-      }
-      renderSideTransferList();
-      currentPreviewNode = null;
-      const box = document.getElementById("modalPreviewBox");
-      if (box) box.classList.remove("maximized");
-      const btnMax = document.getElementById("btnModalMaximize");
-      if (btnMax) { btnMax.innerText = "⛶"; btnMax.title = "最大化窗口"; }
-    }
-  };
   const btnClosePrev = document.getElementById("btnClosePreview");
   if (btnClosePrev) {
     btnClosePrev.onclick = closePreviewFn;
@@ -4906,7 +6790,7 @@ function bindEvents() {
         }
         const mkRes = await fetch("/api/fs/mkdir", { method: "POST", body: fd });
         if (mkRes.ok) {
-          showToast(`✔ 成功在目标位置创建新文件夹 "${cleanName}"`);
+          showToast(`✔ 已创建文件夹 "${cleanName}"`);
           logWebTransfer(`✔ [目标新建文件夹] 成功创建: ${newVPath}`);
           await loadFiles();
           selectedMoveDest = newVPath;
@@ -4992,10 +6876,10 @@ function bindEvents() {
     if (selectedPaths.size === 0) return;
     const count = selectedPaths.size;
     const ok = await showConfirmDialog({
-      title: "🗑️ 批量彻底删除",
-      message: `确定要彻底删除已勾选的 ${count} 个项目吗？\n若包含文件夹，将递归销毁其内部所有的子文件及多层嵌套文件夹！`,
+      title: "🗑️ 批量删除",
+      message: `确定永久删除已选的 ${count} 项？包含文件夹时将一并删除内部文件，不可恢复。`,
       isDanger: true,
-      confirmText: `彻底删除已选 ${count} 项`
+      confirmText: `删除 ${count} 项`
     });
     if (ok) {
       await executeBatchDelete(Array.from(selectedPaths));
@@ -5004,6 +6888,10 @@ function bindEvents() {
 
   document.getElementById("btnBatchDownload").onclick = () => {
     if (selectedPaths.size === 0) return;
+    if (activeZipView && activeZipView.node) {
+      promptDownloadWholeZipFolder(activeZipView.node, `已选 ${selectedPaths.size} 项`);
+      return;
+    }
     const toDownload = filesData.filter(f => selectedPaths.has(f.virtual_path));
     requestWebDownload(toDownload);
   };
@@ -5025,68 +6913,18 @@ function bindEvents() {
     }
     collectPaths(root);
 
-    if (expandedFolders.size >= allPaths.length) {
+    const activeName = cleanFolderDisplayName(currentActiveStorageFolder);
+    const isSpaceExpanded = activeName ? expandedSpaces.has(activeName) : true;
+    if (isSpaceExpanded && expandedFolders.size >= allPaths.length) {
       expandedFolders.clear();
       expandedFolders.add("/");
       document.getElementById("btnExpandAll").innerText = "⛶ 展开全部";
     } else {
+      if (activeName) expandedSpaces.add(activeName);
       allPaths.forEach(p => expandedFolders.add(p));
       document.getElementById("btnExpandAll").innerText = "⊟ 折叠全部";
     }
     renderFolderTree();
-  };
-
-  // 深度整理
-  document.getElementById("btnCompact").onclick = async () => {
-    if (!isConfiguredState) {
-      showToast("请先完成设置并连入 QQ 邮箱！", true);
-      return;
-    }
-    try {
-      const res = await fetch("/api/config");
-      const cfg = await res.json();
-      const mb = cfg.chunk_size_bytes ? Math.round(cfg.chunk_size_bytes / (1024 * 1024)) : 50;
-      const sizeSpan = document.getElementById("dispCompactChunkSize");
-      if (sizeSpan) sizeSpan.innerText = `${mb}MB`;
-    } catch (e) {}
-    document.getElementById("compactModal").classList.remove("hidden");
-  };
-  document.getElementById("btnCancelCompact").onclick = () => {
-    document.getElementById("compactModal").classList.add("hidden");
-  };
-  document.getElementById("btnConfirmCompact").onclick = async () => {
-    document.getElementById("compactModal").classList.add("hidden");
-    const inputVal = await showInputPrompt({
-      title: "⚠️ 深度整理功能确认",
-      desc: "本功能目前尚在完善中，非必要请勿执行！如确实需要执行，请输入字母 y 确认：",
-      label: "输入 y 确认执行",
-      defaultValue: ""
-    });
-    if (!inputVal || inputVal.trim().toLowerCase() !== "y") {
-      showToast("已取消深度整理");
-      return;
-    }
-
-    const btn = document.getElementById("btnConfirmCompact");
-    btn.disabled = true;
-    btn.innerText = "⏳ 正在进行组合装箱重组中...";
-    try {
-      const res = await fetch("/api/maintenance/compact", { method: "POST" });
-      const data = await res.json();
-      btn.disabled = false;
-      btn.innerText = "🚀 开始执行整理";
-      if (data.status === "ok") {
-        showToast(`✔ 深度整理完成！释放了 ${data.saved_mails || 0} 封邮件配额！`);
-        await loadFiles();
-        await loadStatus();
-      } else {
-        showToast("整理异常: " + (data.message || "执行失败"), true);
-      }
-    } catch (e) {
-      btn.disabled = false;
-      btn.innerText = "🚀 开始执行整理";
-      showToast("请求失败: " + e.message, true);
-    }
   };
 
   // 统一空间探测与进入调度器 (首次登录与设置切账号对齐)
@@ -5180,14 +7018,13 @@ function bindEvents() {
           if (fromSettings) {
             document.getElementById("settingsModal").classList.add("hidden");
           }
-          currentActiveStorageFolder = cleanFolderDisplayName(cData.folder || targetFolder);
+          resetFrontendStateForAccountSwitch(cData.folder || targetFolder);
           try {
             localStorage.setItem("qmd_last_folder_" + email, currentActiveStorageFolder);
           } catch (e) {}
-          currentPath = "/";
-          selectedPaths.clear();
-          showToast(`✔ 登录成功！已自动进入专属隔离空间 [${currentActiveStorageFolder}]！`);
+          showToast(`✔ 登录成功，已进入 [${currentActiveStorageFolder}]`);
           await loadStatus();
+          await loadSavedAccounts();
           showCloudLoading(true);
           await loadFiles("/");
           await loadIsolatedSpaces();
@@ -5308,7 +7145,6 @@ function bindEvents() {
         if (typeof frVerifiedCredentials.chunk_size_bytes === "number") payload.chunk_size_bytes = frVerifiedCredentials.chunk_size_bytes;
         if (typeof frVerifiedCredentials.chunk_size_mb === "number") payload.chunk_size_mb = frVerifiedCredentials.chunk_size_mb;
         if (frVerifiedCredentials.download_dir) payload.download_dir = frVerifiedCredentials.download_dir;
-        if (typeof frVerifiedCredentials.max_concurrency === "number") payload.max_concurrency = frVerifiedCredentials.max_concurrency;
         if (typeof frVerifiedCredentials.chunk_download_concurrency === "number") payload.chunk_download_concurrency = frVerifiedCredentials.chunk_download_concurrency;
         if (typeof frVerifiedCredentials.request_delay_ms === "number") payload.request_delay_ms = frVerifiedCredentials.request_delay_ms;
 
@@ -5324,14 +7160,13 @@ function bindEvents() {
 
         if (data.status === "ok") {
           document.getElementById("firstRunModal").classList.add("hidden");
-          currentActiveStorageFolder = cleanFolderDisplayName(data.folder || chosenFolder);
-          currentPath = "/";
-          selectedPaths.clear();
-          showToast(`✔ 欢迎使用！已成功连入专属网盘空间 [${currentActiveStorageFolder}]！`);
+          resetFrontendStateForAccountSwitch(data.folder || chosenFolder);
+          showToast(`✔ 初始化完成，已进入 [${currentActiveStorageFolder}]`);
           await loadStatus();
+          await loadSavedAccounts();
           showCloudLoading(true);
           await loadFiles("/");
-          renderFolderTree();
+          await loadIsolatedSpaces();
           showCloudLoading(false);
         } else {
           showToast("初始化失败: " + (data.message || "请检查邮箱配置"), true);
@@ -5378,59 +7213,101 @@ function bindEvents() {
     });
   }
 
-  // 设置面板
-  document.getElementById("btnSettings").onclick = async () => {
+  // 统一打开设置弹窗助手（先拉取 /api/config 填充表单，防止 IMAP 重连失败弹出空白默认配置覆写真实设置）
+  async function openSettingsModal() {
     if (!isConfiguredState) {
-      showToast("请先完成首次配置并连入 QQ 邮箱！", true);
+      showToast("请先配置 QQ 邮箱", true);
       document.getElementById("firstRunModal").classList.remove("hidden");
       return;
     }
-    const res = await fetch("/api/config");
-    const cfg = await res.json();
-    currentActiveStorageFolder = cleanFolderDisplayName(cfg.display_folder || cfg.storage_folder || currentActiveStorageFolder || "");
-    loadedSettingsEmail = (cfg.email || "").toLowerCase().trim();
-    loadedSettingsAuthCode = (cfg.imap_auth_code || "").trim();
-    document.getElementById("cfgEmail").value = (cfg.email || "").replace("@qq.com", "");
-    document.getElementById("cfgAuthCode").value = cfg.imap_auth_code || "";
-    const nickInput = document.getElementById("cfgUserNick");
-    if (nickInput) nickInput.value = cfg.user_nick || "";
-    const byteInput = document.getElementById("cfgChunkBytes");
-    if (byteInput) {
-      const bytes = cfg.chunk_size_bytes || 52428799;
-      byteInput.value = bytes;
-      updateChunkSizeLabel(bytes);
-      byteInput.oninput = (e) => updateChunkSizeLabel(parseInt(e.target.value, 10) || 0);
-    }
-    configuredDownloadDir = cfg.download_dir || "";
-    const dlDirInput = document.getElementById("cfgDownloadDir");
-    if (dlDirInput) dlDirInput.value = configuredDownloadDir;
-    const cidEl = document.getElementById("cfgComputerId");
-    if (cidEl) cidEl.innerText = cfg.computer_id || "--";
+    try {
+      const res = await fetch("/api/config");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const cfg = await res.json();
+      currentActiveStorageFolder = cleanFolderDisplayName(cfg.display_folder || cfg.storage_folder || currentActiveStorageFolder || "");
+      loadedSettingsEmail = (cfg.email || "").toLowerCase().trim();
+      loadedSettingsAuthCode = (cfg.imap_auth_code || "").trim();
+      hasSavedSettingsAuthCode = !!cfg.has_auth_code || loadedSettingsAuthCode !== "";
+      document.getElementById("cfgEmail").value = (cfg.email || "").replace("@qq.com", "");
+      const authCodeInput = document.getElementById("cfgAuthCode");
+      authCodeInput.value = cfg.imap_auth_code || "";
+      authCodeInput.placeholder = hasSavedSettingsAuthCode ? "已安全保存授权码，留空表示不修改" : "请输入 16 位 IMAP 授权码";
+      const nickInput = document.getElementById("cfgUserNick");
+      if (nickInput) nickInput.value = cfg.user_nick || "";
+      const byteInput = document.getElementById("cfgChunkBytes");
+      if (byteInput) {
+        const bytes = cfg.chunk_size_bytes || 52428799;
+        byteInput.value = bytes;
+        updateChunkSizeLabel(bytes);
+        byteInput.oninput = (e) => updateChunkSizeLabel(parseInt(e.target.value, 10) || 0);
+      }
+      configuredDownloadDir = cfg.download_dir || "";
+      const dlDirInput = document.getElementById("cfgDownloadDir");
+      if (dlDirInput) dlDirInput.value = configuredDownloadDir;
+      const cidEl = document.getElementById("cfgComputerId");
+      if (cidEl) cidEl.innerText = cfg.computer_id || "--";
 
-    // 严格以配置为准
-    configuredDelayMS = (typeof cfg.request_delay_ms === "number" && cfg.request_delay_ms >= 0) ? cfg.request_delay_ms : 250;
-    maxUploadConcurrency = (typeof cfg.max_concurrency === "number" && cfg.max_concurrency >= 1) ? Math.min(3, cfg.max_concurrency) : 1;
-    maxDownloadConcurrency = (typeof cfg.chunk_download_concurrency === "number" && cfg.chunk_download_concurrency >= 1) ? Math.min(5, cfg.chunk_download_concurrency) : 3;
+      configuredDelayMS = (typeof cfg.request_delay_ms === "number" && cfg.request_delay_ms >= 0) ? cfg.request_delay_ms : 250;
+      const savedImapDlConc = (typeof cfg.chunk_download_concurrency === "number" && cfg.chunk_download_concurrency >= 0) ? Math.min(1, cfg.chunk_download_concurrency) : 0;
+      const savedHttpDlConc = (typeof cfg.http_download_concurrency === "number" && cfg.http_download_concurrency >= 0) ? Math.min(8, cfg.http_download_concurrency) : 6;
+      maxDownloadConcurrency = Math.max(1, savedHttpDlConc > 0 ? Math.min(3, savedHttpDlConc) : Math.max(1, savedImapDlConc));
 
-    document.getElementById("cfgDelay").value = configuredDelayMS;
-    document.getElementById("cfgConcurrency").value = maxUploadConcurrency;
-    if (document.getElementById("cfgChunkConcurrency")) {
-      document.getElementById("cfgChunkConcurrency").value = maxDownloadConcurrency;
-    }
-    if (document.getElementById("cfgHTTPDownloadConcurrency")) {
-      document.getElementById("cfgHTTPDownloadConcurrency").value = (typeof cfg.http_download_concurrency === "number" && cfg.http_download_concurrency >= 0) ? Math.min(5, cfg.http_download_concurrency) : 3;
-    }
-    if (document.getElementById("cfgHTTPUploadConcurrency")) {
-      document.getElementById("cfgHTTPUploadConcurrency").value = (typeof cfg.http_upload_concurrency === "number" && cfg.http_upload_concurrency >= 0) ? Math.min(3, cfg.http_upload_concurrency) : 1;
-    }
-    const thumbCacheEl = document.getElementById("cfgThumbLocalCache");
-    if (thumbCacheEl) {
-      thumbCacheEl.checked = (cfg.thumb_local_cache !== false);
-    }
+      document.getElementById("cfgDelay").value = configuredDelayMS;
+      const skipImapEl = document.getElementById("cfgSkipIMAPWhenHTTP");
+      if (skipImapEl) {
+        skipImapEl.checked = (savedImapDlConc === 0);
+      }
+      const httpDlInputEl = document.getElementById("cfgHTTPDownloadConcurrency");
+      if (httpDlInputEl) {
+        httpDlInputEl.value = savedHttpDlConc;
+      }
+      syncSkipIMAPDownloadToggleState();
+      if (document.getElementById("cfgHTTPUploadConcurrency")) {
+        document.getElementById("cfgHTTPUploadConcurrency").value = (typeof cfg.http_upload_concurrency === "number" && cfg.http_upload_concurrency >= 0) ? Math.min(8, cfg.http_upload_concurrency) : 5;
+      }
+      if (document.getElementById("cfgFolderUploadMode")) {
+        configuredFolderUploadMode = cfg.folder_upload_mode || "ask";
+        document.getElementById("cfgFolderUploadMode").value = configuredFolderUploadMode;
+      }
+      const thumbCacheEl = document.getElementById("cfgThumbLocalCache");
+      if (thumbCacheEl) {
+        thumbCacheEl.checked = (cfg.thumb_local_cache !== false);
+      }
 
-    switchSettingsTab("account");
-    document.getElementById("settingsModal").classList.remove("hidden");
-  };
+      switchSettingsTab("account");
+      closeAddAccountForm();
+      loadSavedAccounts();
+      document.getElementById("settingsModal").classList.remove("hidden");
+    } catch (err) {
+      showToast("❌ 加载配置失败: " + (err && err.message ? err.message : String(err)), true);
+    }
+  }
+  window.__openSettingsModal = openSettingsModal;
+
+  // 设置面板
+  document.getElementById("btnSettings").onclick = openSettingsModal;
+
+  function syncSkipIMAPDownloadToggleState() {
+    const httpEl = document.getElementById("cfgHTTPDownloadConcurrency");
+    const skipEl = document.getElementById("cfgSkipIMAPWhenHTTP");
+    const wrapEl = document.getElementById("cfgSkipIMAPWhenHTTPWrap");
+    const tipEl = document.getElementById("cfgSkipIMAPWhenHTTPTip");
+    if (!skipEl) return;
+    const httpVal = httpEl ? parseInt(httpEl.value, 10) : 6;
+    const isHttpDisabled = (!isNaN(httpVal) && httpVal <= 0);
+    skipEl.disabled = isHttpDisabled;
+    if (wrapEl) wrapEl.style.opacity = isHttpDisabled ? "0.6" : "";
+    if (tipEl) {
+      tipEl.textContent = isHttpDisabled
+        ? "当前已禁用 HTTP 下载，将自动使用 1 路 IMAP 下载"
+        : "默认勾选（纯 HTTP 极速下载）；取消勾选则额外并行 1 路 IMAP。HTTP 禁用或失效时始终自动回退 1 路 IMAP";
+    }
+  }
+  const cfgHttpDlEl = document.getElementById("cfgHTTPDownloadConcurrency");
+  if (cfgHttpDlEl) {
+    cfgHttpDlEl.addEventListener("input", syncSkipIMAPDownloadToggleState);
+    cfgHttpDlEl.addEventListener("change", syncSkipIMAPDownloadToggleState);
+  }
 
   // 设置弹窗标签切换 (账号 / 功能 / 上传 / 下载)
   document.querySelectorAll("#settingsModal .settings-tab-btn").forEach(btn => {
@@ -5444,10 +7321,6 @@ function bindEvents() {
   const btnCloseNF = document.getElementById("btnCloseNewFolderModal");
   if (btnCloseNF) {
     btnCloseNF.onclick = () => document.getElementById("btnCancelNewFolder").click();
-  }
-  const btnCloseCompact = document.getElementById("btnCloseCompactModal");
-  if (btnCloseCompact) {
-    btnCloseCompact.onclick = () => document.getElementById("btnCancelCompact").click();
   }
   const btnCloseHealth = document.getElementById("btnCloseHealthModal");
   if (btnCloseHealth) {
@@ -5473,21 +7346,33 @@ function bindEvents() {
       if (!confirm("确定要安全退出 QQMailDrive 吗？\n\n退出后将：\n1. 自动同步并保存云端主索引\n2. 释放 IMAP 及 HTTP 长连接通道\n3. 关闭本地核心服务进程\n\n退出后您可以随时重新打开 QQMailDrive.exe 再次启动。")) {
         return;
       }
-      showToast("正在安全保存索引并退出服务...", 3000);
+      showToast("正在保存并退出...", false, 3000);
       setBackendOfflineUI(true);
       try {
         await fetch("/api/exit", { method: "POST" });
       } catch (e) {}
-      showToast("✔ QQMailDrive 已安全退出，您可以关闭此网页", 8000);
+      showToast("✔ 服务已退出，可关闭此页面", false, 8000);
     };
   }
 
   let loadedSettingsEmail = "";
   let loadedSettingsAuthCode = "";
+  let hasSavedSettingsAuthCode = false;
 
   const settingsFormEl = document.getElementById("settingsForm");
   if (settingsFormEl) {
     settingsFormEl.querySelectorAll("input").forEach(input => {
+      if (input.classList.contains("add-account-input")) {
+        // 拦截新增账号子输入框回车，改为提交新增账号而非触发外层 settingsForm 保存
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const addBtn = document.getElementById("btnSaveNewAccountOnly");
+            if (addBtn) addBtn.click();
+          }
+        });
+        return;
+      }
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
           e.preventDefault();
@@ -5498,6 +7383,75 @@ function bindEvents() {
     });
   }
 
+  // 多账号快捷切号与管理事件绑定
+  const btnNavAccountSwitch = document.getElementById("btnNavAccountSwitch");
+  if (btnNavAccountSwitch) {
+    btnNavAccountSwitch.onclick = (e) => {
+      e.stopPropagation();
+      if (!isConfiguredState) {
+        document.getElementById("firstRunModal").classList.remove("hidden");
+        return;
+      }
+      const switcher = document.getElementById("navAccountSwitcher");
+      const dropdown = document.getElementById("navAccountDropdown");
+      if (!switcher || !dropdown) return;
+      const willOpen = dropdown.classList.contains("hidden");
+      if (willOpen) {
+        switcher.classList.add("open");
+        dropdown.classList.remove("hidden");
+        loadSavedAccounts();
+      } else {
+        closeNavAccountDropdown();
+      }
+    };
+  }
+
+  document.addEventListener("click", (e) => {
+    const switcher = document.getElementById("navAccountSwitcher");
+    if (switcher && !switcher.contains(e.target)) {
+      closeNavAccountDropdown();
+    }
+  });
+
+  const btnNavAccountManage = document.getElementById("btnNavAccountManage");
+  if (btnNavAccountManage) {
+    btnNavAccountManage.onclick = async () => {
+      closeNavAccountDropdown();
+      const btnSettingsEl = document.getElementById("btnSettings");
+      if (btnSettingsEl) {
+        await btnSettingsEl.onclick();
+        openAddAccountForm(null);
+      }
+    };
+  }
+
+  const btnToggleAddAccount = document.getElementById("btnToggleAddAccount");
+  if (btnToggleAddAccount) {
+    btnToggleAddAccount.onclick = () => {
+      const box = document.getElementById("addAccountBox");
+      if (box && !box.classList.contains("hidden") && !editingSavedAccountEmail) {
+        closeAddAccountForm();
+      } else {
+        openAddAccountForm(null);
+      }
+    };
+  }
+
+  const btnCancelAddAccount = document.getElementById("btnCancelAddAccount");
+  if (btnCancelAddAccount) {
+    btnCancelAddAccount.onclick = () => closeAddAccountForm();
+  }
+
+  const btnSaveNewAccountOnly = document.getElementById("btnSaveNewAccountOnly");
+  if (btnSaveNewAccountOnly) {
+    btnSaveNewAccountOnly.onclick = () => submitNewOrEditAccount(false);
+  }
+
+  const btnSaveAndSwitchAccount = document.getElementById("btnSaveAndSwitchAccount");
+  if (btnSaveAndSwitchAccount) {
+    btnSaveAndSwitchAccount.onclick = () => submitNewOrEditAccount(true);
+  }
+
   document.getElementById("settingsForm").onsubmit = async (e) => {
     e.preventDefault();
     const submitBtn = document.getElementById("settingsForm").querySelector("button[type='submit']");
@@ -5505,121 +7459,114 @@ function bindEvents() {
       submitBtn.disabled = true;
       submitBtn.innerText = "⏳ 正在保存设置...";
     }
-    const rawEmail = document.getElementById("cfgEmail").value.trim();
-    if (!rawEmail) {
-      showToast("请输入 QQ 邮箱账号！", true);
-      switchSettingsTab("account");
-      const el = document.getElementById("cfgEmail");
-      if (el) el.focus();
-      if (submitBtn) { submitBtn.disabled = false; submitBtn.innerText = "保存设置"; }
-      return;
-    }
-    const authCode = document.getElementById("cfgAuthCode").value.trim();
-    if (!authCode) {
-      showToast("请输入 IMAP 授权码！", true);
-      switchSettingsTab("account");
-      const el = document.getElementById("cfgAuthCode");
-      if (el) el.focus();
-      if (submitBtn) { submitBtn.disabled = false; submitBtn.innerText = "保存设置"; }
-      return;
-    }
-    const chunkBytes = parseInt(document.getElementById("cfgChunkBytes").value, 10) || 52428799;
-    if (chunkBytes < 1048576) {
-      showToast("单分片大小不能小于 1MB (1048576 字节)！", true);
-      switchSettingsTab("features");
-      const el = document.getElementById("cfgChunkBytes");
-      if (el) el.focus();
-      if (submitBtn) { submitBtn.disabled = false; submitBtn.innerText = "保存设置"; }
-      return;
-    }
-    const finalEmail = rawEmail.includes("@") ? rawEmail : (rawEmail + "@qq.com");
-    const userNickVal = (document.getElementById("cfgUserNick") ? document.getElementById("cfgUserNick").value.trim() : "");
-    const dlDirVal = (document.getElementById("cfgDownloadDir") ? document.getElementById("cfgDownloadDir").value.trim() : "");
-    configuredDownloadDir = dlDirVal;
-
-    // 读取用户真实输入的延时与并发数，用户设 0 就是 0，设 250 就是 250，绝不强行锁死 500！
-    const userDelay = parseInt(document.getElementById("cfgDelay").value, 10);
-    configuredDelayMS = isNaN(userDelay) ? 250 : Math.max(0, userDelay);
-
-    const userUploadConc = parseInt(document.getElementById("cfgConcurrency").value, 10);
-    maxUploadConcurrency = isNaN(userUploadConc) ? 1 : Math.min(3, Math.max(1, userUploadConc));
-
-    const userDlConc = document.getElementById("cfgChunkConcurrency") ? parseInt(document.getElementById("cfgChunkConcurrency").value, 10) : 3;
-    maxDownloadConcurrency = (isNaN(userDlConc) || userDlConc < 1) ? 3 : Math.min(5, Math.max(1, userDlConc));
-    const userHttpDlConc = document.getElementById("cfgHTTPDownloadConcurrency") ? parseInt(document.getElementById("cfgHTTPDownloadConcurrency").value, 10) : 3;
-    const finalHttpDlConc = isNaN(userHttpDlConc) ? 3 : Math.min(5, Math.max(0, userHttpDlConc));
-    const userHttpUpConc = document.getElementById("cfgHTTPUploadConcurrency") ? parseInt(document.getElementById("cfgHTTPUploadConcurrency").value, 10) : 1;
-    const finalHttpUpConc = isNaN(userHttpUpConc) ? 1 : Math.min(3, Math.max(0, userHttpUpConc));
-    const thumbLocalCacheVal = document.getElementById("cfgThumbLocalCache") ? document.getElementById("cfgThumbLocalCache").checked : true;
-
-    // 判定是否切换了账号凭据 (邮箱或授权码变更)
-    const isAccountChanged = (loadedSettingsEmail !== "" && finalEmail.toLowerCase().trim() !== loadedSettingsEmail) ||
-                            (loadedSettingsAuthCode !== "" && authCode !== loadedSettingsAuthCode);
-
-    if (isAccountChanged) {
-      // 切换账号走统一空间探测调度器 (0个创建、1个直入、多个选择，且排除收到的文件)
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.innerText = "⏳ 正在探测新账号空间...";
+    try {
+      const rawEmail = document.getElementById("cfgEmail").value.trim();
+      if (!rawEmail) {
+        showToast("请输入 QQ 邮箱账号！", true);
+        switchSettingsTab("account");
+        const el = document.getElementById("cfgEmail");
+        if (el) el.focus();
+        return;
       }
-      const ok = await resolveAccountAndMount(finalEmail, authCode, {
+      const finalEmail = rawEmail.includes("@") ? rawEmail : (rawEmail + "@qq.com");
+      const isEmailChanged = (loadedSettingsEmail !== "" && finalEmail.toLowerCase().trim() !== loadedSettingsEmail);
+      const authCode = document.getElementById("cfgAuthCode").value.trim();
+      if (!authCode && (isEmailChanged || !hasSavedSettingsAuthCode)) {
+        showToast("请输入 IMAP 授权码！", true);
+        switchSettingsTab("account");
+        const el = document.getElementById("cfgAuthCode");
+        if (el) el.focus();
+        return;
+      }
+      const chunkBytes = parseInt(document.getElementById("cfgChunkBytes").value, 10) || 52428799;
+      if (chunkBytes < 1048576) {
+        showToast("单分片大小不能小于 1MB (1048576 字节)！", true);
+        switchSettingsTab("features");
+        const el = document.getElementById("cfgChunkBytes");
+        if (el) el.focus();
+        return;
+      }
+      const userNickVal = (document.getElementById("cfgUserNick") ? document.getElementById("cfgUserNick").value.trim() : "");
+      const dlDirVal = (document.getElementById("cfgDownloadDir") ? document.getElementById("cfgDownloadDir").value.trim() : "");
+      configuredDownloadDir = dlDirVal;
+
+      const userDelay = parseInt(document.getElementById("cfgDelay").value, 10);
+      configuredDelayMS = isNaN(userDelay) ? 250 : Math.max(0, userDelay);
+
+      const skipImapWhenHttp = document.getElementById("cfgSkipIMAPWhenHTTP") ? document.getElementById("cfgSkipIMAPWhenHTTP").checked : true;
+      const finalImapDlConc = skipImapWhenHttp ? 0 : 1;
+      const userHttpDlConc = document.getElementById("cfgHTTPDownloadConcurrency") ? parseInt(document.getElementById("cfgHTTPDownloadConcurrency").value, 10) : 6;
+      const finalHttpDlConc = isNaN(userHttpDlConc) ? 6 : Math.min(8, Math.max(0, userHttpDlConc));
+      maxDownloadConcurrency = Math.max(1, finalHttpDlConc > 0 ? Math.min(3, finalHttpDlConc) : Math.max(1, finalImapDlConc));
+      const userHttpUpConc = document.getElementById("cfgHTTPUploadConcurrency") ? parseInt(document.getElementById("cfgHTTPUploadConcurrency").value, 10) : 5;
+      const finalHttpUpConc = isNaN(userHttpUpConc) ? 5 : Math.min(8, Math.max(0, userHttpUpConc));
+      const folderUploadModeVal = document.getElementById("cfgFolderUploadMode") ? (document.getElementById("cfgFolderUploadMode").value || "ask") : (configuredFolderUploadMode || "ask");
+      configuredFolderUploadMode = folderUploadModeVal;
+      const thumbLocalCacheVal = document.getElementById("cfgThumbLocalCache") ? document.getElementById("cfgThumbLocalCache").checked : true;
+
+      const isAccountChanged = isEmailChanged || (authCode !== "" && authCode !== loadedSettingsAuthCode);
+
+      if (isAccountChanged) {
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.innerText = "⏳ 正在探测新账号空间...";
+        }
+        await resolveAccountAndMount(finalEmail, authCode, {
+          user_nick: userNickVal,
+          chunk_size_bytes: chunkBytes,
+          chunk_size_mb: Math.round(chunkBytes / (1024 * 1024)),
+          download_dir: dlDirVal,
+          chunk_download_concurrency: finalImapDlConc,
+          http_download_concurrency: finalHttpDlConc,
+          http_upload_concurrency: finalHttpUpConc,
+          request_delay_ms: configuredDelayMS,
+          folder_upload_mode: folderUploadModeVal,
+          thumb_local_cache: thumbLocalCacheVal,
+        }, true);
+        return;
+      }
+
+      const cfg = {
+        email: finalEmail,
         user_nick: userNickVal,
+        imap_auth_code: authCode,
+        storage_folder: currentActiveStorageFolder,
         chunk_size_bytes: chunkBytes,
         chunk_size_mb: Math.round(chunkBytes / (1024 * 1024)),
         download_dir: dlDirVal,
-        max_concurrency: maxUploadConcurrency,
-        chunk_download_concurrency: maxDownloadConcurrency,
+        chunk_download_concurrency: finalImapDlConc,
         http_download_concurrency: finalHttpDlConc,
         http_upload_concurrency: finalHttpUpConc,
         request_delay_ms: configuredDelayMS,
+        folder_upload_mode: folderUploadModeVal,
         thumb_local_cache: thumbLocalCacheVal,
-      }, true);
+      };
 
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cfg),
+      });
+      const data = await res.json();
+      document.getElementById("settingsModal").classList.add("hidden");
+      if (data.status === "ok") {
+        logWebTransfer(`✔ [系统设置] 配置已更新并同步至云端: HTTP下载 ${finalHttpDlConc} / IMAP协同 ${finalImapDlConc === 0 ? "关闭(HTTP可用时)" : "1路"}, 出队延时 ${configuredDelayMS}ms`);
+        showToast("✔ 设置已保存");
+      } else {
+        logWebTransfer(`⚠️ [系统设置] 设置保存提示: ${data.message || "请核对授权码"}`);
+        showToast("设置保存提示: " + (data.message || "请核对授权码"), true);
+      }
+      await loadStatus();
+      await loadFiles();
+      processQueueDispatcher();
+    } catch (err) {
+      showToast("❌ 保存设置失败: " + (err && err.message ? err.message : "网络异常"), true);
+    } finally {
       if (submitBtn) {
         submitBtn.disabled = false;
         submitBtn.innerText = "保存设置";
       }
-      return;
     }
-
-    // 账号未变：仅更新并发、延时等常规参数，秒级生效
-    const cfg = {
-      email: finalEmail,
-      user_nick: userNickVal,
-      imap_auth_code: authCode,
-      storage_folder: currentActiveStorageFolder, // 保持用户当前已打开的文件夹不变
-      chunk_size_bytes: chunkBytes,
-      chunk_size_mb: Math.round(chunkBytes / (1024 * 1024)),
-      download_dir: dlDirVal,
-      max_concurrency: maxUploadConcurrency,
-      chunk_download_concurrency: maxDownloadConcurrency,
-      http_download_concurrency: finalHttpDlConc,
-      http_upload_concurrency: finalHttpUpConc,
-      request_delay_ms: configuredDelayMS,
-      thumb_local_cache: thumbLocalCacheVal,
-    };
-
-    const res = await fetch("/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cfg),
-    });
-    const data = await res.json();
-    document.getElementById("settingsModal").classList.add("hidden");
-    if (data.status === "ok") {
-      logWebTransfer(`✔ [系统设置] 配置已更新并同步至云端: 下载并发 ${maxDownloadConcurrency} 链路, 出队延时 ${configuredDelayMS}ms`);
-      showToast(`✔ 设置已保存并同步至云端！(当前电脑下载目录已绑定)`);
-    } else {
-      logWebTransfer(`⚠️ [系统设置] 设置保存提示: ${data.message || "请核对授权码"}`);
-      showToast("设置已保存，但连接提示: " + (data.message || "请核对授权码"), true);
-    }
-    if (submitBtn) {
-      submitBtn.disabled = false;
-      submitBtn.innerText = "保存设置";
-    }
-    await loadStatus();
-    await loadFiles();
-    processQueueDispatcher();
   };
 
   
@@ -5638,6 +7585,7 @@ function bindEvents() {
 
   let pendingSharePaths = [];
   let webmailQRPollTimer = null;
+  let webmailQRPollSeq = 0;
   let currentWebmailQRSig = "";
   let currentWebmailUUID = "";
   let isWebmailValidSession = false;
@@ -5661,8 +7609,9 @@ function bindEvents() {
   }
 
   function stopWebmailQRPoll() {
+    webmailQRPollSeq++;
     if (webmailQRPollTimer) {
-      clearInterval(webmailQRPollTimer);
+      clearTimeout(webmailQRPollTimer);
       webmailQRPollTimer = null;
     }
   }
@@ -5670,6 +7619,8 @@ function bindEvents() {
   async function loadWebmailQRCode(customTipHtml = "") {
     if (customTipHtml === "qq" || customTipHtml === "wx") customTipHtml = "";
     stopWebmailQRPoll();
+    const currentSeq = webmailQRPollSeq;
+    let handled = false;
 
     if (customTipHtml) {
       if (webmailQRTip) webmailQRTip.innerHTML = customTipHtml;
@@ -5680,15 +7631,28 @@ function bindEvents() {
     try {
       const res = await fetch("/api/webmail/qr");
       const data = await res.json();
-      if (data.status === "ok" && data.qr_b64) {
-        currentWebmailQRSig = data.qrsig || "";
+      if (currentSeq !== webmailQRPollSeq || (shareModal && shareModal.classList.contains("hidden"))) {
+        return;
+      }
+      if (data.status === "ok" && data.qr_b64 && data.qrsig) {
+        currentWebmailQRSig = data.qrsig;
         if (webmailQRImg) webmailQRImg.src = data.qr_b64;
         if (!customTipHtml && webmailQRTip) {
           webmailQRTip.innerText = "请使用当前账号对应的【手机 QQ】扫码授权";
         }
 
-        // 启动高频心跳轮询状态
-        webmailQRPollTimer = setInterval(async () => {
+        const scheduleNext = () => {
+          if (handled || currentSeq !== webmailQRPollSeq) return;
+          if (shareModal && shareModal.classList.contains("hidden")) {
+            stopWebmailQRPoll();
+            return;
+          }
+          webmailQRPollTimer = setTimeout(pollOnce, 1800);
+        };
+
+        const pollOnce = async () => {
+          webmailQRPollTimer = null;
+          if (handled || currentSeq !== webmailQRPollSeq) return;
           if (shareModal && shareModal.classList.contains("hidden")) {
             stopWebmailQRPoll();
             return;
@@ -5700,7 +7664,15 @@ function bindEvents() {
               body: JSON.stringify({ qrsig: currentWebmailQRSig })
             });
             const cData = await cRes.json();
-            if (cData.code === 0) {
+            if (handled || currentSeq !== webmailQRPollSeq) return;
+            if (shareModal && shareModal.classList.contains("hidden")) {
+              stopWebmailQRPoll();
+              return;
+            }
+            const isAccountMismatch = !!(cData.message && (cData.message.includes("安全拦截") || cData.message.includes("不一致")));
+
+            if (cData.status === "ok" && cData.code === 0) {
+              handled = true;
               stopWebmailQRPoll();
               isWebmailValidSession = true;
               isHttpConnected = true;
@@ -5708,28 +7680,44 @@ function bindEvents() {
               loadStatus();
               if (webmailStatusBox) webmailStatusBox.classList.remove("hidden");
               if (webmailQRBox) webmailQRBox.classList.add("hidden");
-              showToast("✔ 手机 QQ 扫码授权成功，账号校验一致！云端秒转已就绪！");
-            } else if (cData.code === -1 || cData.status === "error" || (cData.message && (cData.message.includes("安全拦截") || cData.message.includes("不一致")))) {
+              showToast("✔ 扫码授权成功，云端转发已就绪");
+              return;
+            } else if (isAccountMismatch) {
+              handled = true;
               stopWebmailQRPoll();
               const errMsg = cData.message || "❌ [安全拦截] 扫码账号与当前网盘配置账号不一致！已自动终止授权，防止串号！请换用当前账号对应的手机 QQ 扫码。";
               const tipHtml = `<div style="color: #dc2626; font-weight: 600; line-height: 1.4; padding: 6px 10px; background: #fef2f2; border-radius: 6px; border: 1px solid #fecaca; margin-top: 6px; text-align: left; font-size: 12px;">${escapeHtml(errMsg)}<div style="font-size: 11px; color: #b91c1c; margin-top: 3px;">⚡ 二维码已自动刷新，请换用当前账号对应的手机 QQ 重新扫码</div></div>`;
               // 用户体验优化：无需弹窗和气泡打扰，直接在卡片内展示拦截提醒，并全自动无感换取新二维码
               loadWebmailQRCode(tipHtml);
+              return;
             } else if (cData.code === 67) {
               if (webmailQRTip) webmailQRTip.innerText = "📱 手机 QQ 已扫码，请在手机上点击确认登录";
+              scheduleNext();
             } else if (cData.code === 65) {
+              handled = true;
               if (webmailQRTip) webmailQRTip.innerText = "⚠️ 二维码已失效，请点击下方刷新";
               stopWebmailQRPoll();
-            } else if (cData.status === "error") {
+              return;
+            } else if (cData.code === -1 || cData.status === "error") {
+              handled = true;
               stopWebmailQRPoll();
-              if (webmailQRTip) webmailQRTip.innerText = "⚠️ 扫码授权失败: " + (cData.message || "");
+              if (webmailQRTip) webmailQRTip.innerText = "⚠️ 扫码授权失败: " + (cData.message || "请点击下方刷新重试");
+              return;
+            } else {
+              scheduleNext();
             }
-          } catch (err) {}
-        }, 1800);
+          } catch (err) {
+            scheduleNext();
+          }
+        };
+
+        // 启动串行心跳轮询状态
+        scheduleNext();
       } else {
-        if (webmailQRTip) webmailQRTip.innerText = "获取二维码失败: " + (data.message || "");
+        if (webmailQRTip) webmailQRTip.innerText = "获取二维码失败: " + (data.message || "未返回有效二维码凭证");
       }
     } catch (err) {
+      if (currentSeq !== webmailQRPollSeq) return;
       if (webmailQRTip) webmailQRTip.innerText = "网络异常: " + err.message;
     }
   }
@@ -5761,7 +7749,7 @@ function bindEvents() {
     }
 
     if (totalContainedFiles === 0) {
-      showToast("⚠️ 所选文件夹为空 (包含 0 个文件)，暂不支持分享纯空目录！", true);
+      showToast("⚠️ 空文件夹暂不支持分享", true);
       return;
     }
 
@@ -5807,7 +7795,7 @@ function bindEvents() {
         email += "@qq.com";
       }
       if (!isWebmailValidSession) {
-        showToast("⚠️ 【云端免流秒转】尚未授权！请先在弹窗上方通过手机 QQ 扫码授权就绪后再发送！", true);
+        showToast("⚠️ 请先在上方扫码授权后再发送", true);
         return;
       }
 
@@ -5826,9 +7814,9 @@ function bindEvents() {
         if (data.status === "ok") {
           stopWebmailQRPoll();
           if (data.mode === "cloud_fast") {
-            showToast(`⚡ 已启动向 ${email} 的【云端免流秒转发】任务，本地 0 流量消耗！可在左侧队列查看进度！`);
+            showToast(`⚡ 已开始云端免流分享至 ${email}`);
           } else {
-            showToast(`🚀 已启动向 ${email} 的标准分享任务，可在左侧队列查看实时进度！`);
+            showToast(`🚀 已开始分享至 ${email}`);
           }
           shareModal.classList.add("hidden");
           renderSideTransferList();
@@ -5839,7 +7827,7 @@ function bindEvents() {
         showToast("❌ 发送请求异常: " + err.message, true);
       } finally {
         btnConfirmShare.disabled = false;
-        btnConfirmShare.innerText = "🚀 立即发送分享";
+        btnConfirmShare.innerText = "🚀 发送分享";
       }
     };
   }
@@ -5848,6 +7836,7 @@ function bindEvents() {
   if (ctxShare) {
     ctxShare.onclick = (e) => {
       e.stopPropagation();
+      if (ctxShare.classList.contains("disabled") || (activeZipView && activeZipView.node)) return;
       closeContextMenu();
       if (selectedPaths.size > 1) {
         openShareModal(Array.from(selectedPaths));
@@ -5882,14 +7871,18 @@ function bindEvents() {
     setTimeout(() => {
       btn.innerText = originText;
       btn.disabled = false;
-      showToast("✔ 已同步最新云端文件列表");
+      showToast("✔ 列表已刷新");
     }, 300);
   };
 
   // 新建文件夹网页原生弹窗
   document.getElementById("btnNewFolder").onclick = () => {
     if (!isConfiguredState) {
-      showToast("请先完成设置并连入 QQ 邮箱！", true);
+      showToast("请先配置 QQ 邮箱", true);
+      return;
+    }
+    if (activeZipView && activeZipView.node) {
+      showToast("⚠️ ZIP 只读视图不支持新建文件夹", true);
       return;
     }
     const modal = document.getElementById("newFolderModal");
@@ -5914,24 +7907,29 @@ function bindEvents() {
     const btnConfirm = document.getElementById("btnConfirmNewFolder");
     if (btnConfirm) { btnConfirm.disabled = true; btnConfirm.innerText = "⏳ 创建中..."; }
 
-    const vPath = (currentPath === "/" ? "" : currentPath) + "/" + name;
-    const fd = new FormData();
-    fd.append("path", vPath);
-    const mkRes = await fetch("/api/fs/mkdir", { method: "POST", body: fd });
+    try {
+      const vPath = (currentPath === "/" ? "" : currentPath) + "/" + name;
+      const fd = new FormData();
+      fd.append("path", vPath);
+      const mkRes = await fetch("/api/fs/mkdir", { method: "POST", body: fd });
 
-    document.getElementById("newFolderModal").classList.add("hidden");
-    expandedFolders.add(currentPath);
-    if (mkRes.ok) {
-      logWebTransfer(`✔ [新建文件夹] 成功创建文件夹: ${vPath}`);
-      showToast(`✔ 文件夹 "${name}" 创建成功`);
-    } else {
-      const txt = await mkRes.text();
-      logWebTransfer(`❌ [新建文件夹失败] 创建文件夹失败: ${txt || mkRes.status}`);
-      showToast(`❌ 创建文件夹失败: ${txt || mkRes.status}`, true);
+      document.getElementById("newFolderModal").classList.add("hidden");
+      expandedFolders.add(currentPath);
+      if (mkRes.ok) {
+        logWebTransfer(`✔ [新建文件夹] 成功创建文件夹: ${vPath}`);
+        showToast(`✔ 文件夹 "${name}" 创建成功`);
+      } else {
+        const txt = await mkRes.text();
+        logWebTransfer(`❌ [新建文件夹失败] 创建文件夹失败: ${txt || mkRes.status}`);
+        showToast(`❌ 创建文件夹失败: ${txt || mkRes.status}`, true);
+      }
+      await loadFiles();
+    } catch (err) {
+      showToast(`❌ 创建文件夹异常: ${err && err.message ? err.message : "网络错误"}`, true);
+    } finally {
+      isCreatingFolder = false;
+      if (btnConfirm) { btnConfirm.disabled = false; btnConfirm.innerText = "创建"; }
     }
-    await loadFiles();
-    isCreatingFolder = false;
-    if (btnConfirm) { btnConfirm.disabled = false; btnConfirm.innerText = "立即创建"; }
   };
 
   document.getElementById("btnConfirmNewFolder").onclick = submitNewFolder;
@@ -5940,16 +7938,26 @@ function bindEvents() {
   };
 }
 
+let healthCheckSessionSeq = 0;
+
 async function triggerHealthCheck() {
+  const sessionSeq = ++healthCheckSessionSeq;
   const modal = document.getElementById("healthModal");
   const resBox = document.getElementById("healthResults");
   const btnApply = document.getElementById("btnApplyRepair");
+  const btnScanResiduals = document.getElementById("btnScanResiduals");
   btnApply.classList.add("hidden");
+  if (btnScanResiduals) {
+    btnScanResiduals.classList.add("hidden");
+    btnScanResiduals.disabled = false;
+    btnScanResiduals.innerText = "🧹 检查草稿箱/收件箱残留";
+    btnScanResiduals.onclick = null;
+  }
   resBox.innerHTML = `
     <div class="health-loading-wrap">
       <div class="health-spinner"></div>
-      <div class="health-loading-text">🔍 正在以只读模式扫描云端邮件报头...</div>
-      <div class="health-loading-sub">正在核对当前隔离空间数据一致性，请稍候</div>
+      <div class="health-loading-text">🔍 正在以只读模式扫描当前空间邮件报头...</div>
+      <div class="health-loading-sub">仅核对当前隔离空间数据一致性，请稍候</div>
     </div>
   `;
   modal.classList.remove("hidden");
@@ -5957,83 +7965,179 @@ async function triggerHealthCheck() {
   try {
     const res = await fetch("/api/health/check");
     const data = await res.json();
+    if (sessionSeq !== healthCheckSessionSeq) return;
 
     if (data.error) {
-      resBox.innerHTML = `<p style="color: #ef4444;">${data.error}</p>`;
+      resBox.innerHTML = `<p style="color: #ef4444;">${escapeHtml(data.error)}</p>`;
       btnApply.classList.add("hidden");
       return;
     }
 
-    let html = `<p><strong>已审查邮件总数:</strong> ${data.total_mails_scanned} 封</p>`;
-    html += `<p><strong>主索引更新次数:</strong>  ${data.master_index_ver}</p><hr style="margin: 10px 0; border: 0; border-top: 1px solid #e2e8f0;">`;
+    let html = `<p><strong>已审查邮件总数:</strong> ${Number(data.total_mails_scanned) || 0} 封</p>`;
+    html += `<p><strong>主索引更新次数:</strong>  ${Number(data.master_index_ver) || 0}</p><hr style="margin: 10px 0; border: 0; border-top: 1px solid #e2e8f0;">`;
 
-    let hasIssue = false;
+    const renderHealthFileItem = (rawPath, displayName, badgeText, badgeType) => {
+      const normalized = String(rawPath || "").replace(/\\/g, "/");
+      const lastSlash = normalized.lastIndexOf("/");
+      const dirPart = lastSlash > 0 ? normalized.slice(0, lastSlash) : "";
+      const filePart = displayName || (lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized) || normalized;
+      const fullTitle = normalized || filePart;
+      return `
+        <div class="health-issue-item health-issue-${badgeType}" title="${escapeHtml(fullTitle)}">
+          <div class="health-issue-info">
+            <div class="health-issue-name">${escapeHtml(filePart)}</div>
+            ${dirPart ? `<div class="health-issue-path">目录: ${escapeHtml(dirPart)}</div>` : ""}
+          </div>
+          <span class="health-issue-badge health-badge-${badgeType}">${escapeHtml(badgeText)}</span>
+        </div>
+      `;
+    };
+
+    let hasMainIssue = false;
     if (data.orphan_files && data.orphan_files.length > 0) {
-      hasIssue = true;
-      html += `<p style="color: #2563eb;"><strong>发现未入库的完好文件 (${data.orphan_files.length} 个):</strong></p><ul>`;
-      data.orphan_files.forEach(o => html += `<li>${o.name} (分片齐备，可一键补录)</li>`);
-      html += `</ul>`;
+      hasMainIssue = true;
+      html += `<div class="health-section-title health-title-info">未入库文件 (${data.orphan_files.length} 个)</div>`;
+      html += `<div class="health-issue-list">`;
+      data.orphan_files.forEach(o => {
+        html += renderHealthFileItem(o.virtual_path || o.name, o.name, "可补录", "info");
+      });
+      html += `</div>`;
     }
 
     if (data.ghost_entries && data.ghost_entries.length > 0) {
-      hasIssue = true;
-      html += `<p style="color: #ef4444; margin-top: 8px;"><strong>发现失效死条目 (${data.ghost_entries.length} 个):</strong></p><ul>`;
-      data.ghost_entries.forEach(g => html += `<li>${g} (云端邮件已丢失，需清理)</li>`);
-      html += `</ul>`;
+      hasMainIssue = true;
+      html += `<div class="health-section-title health-title-danger">失效索引 (${data.ghost_entries.length} 个)</div>`;
+      html += `<div class="health-issue-list">`;
+      data.ghost_entries.forEach(g => {
+        html += renderHealthFileItem(g, "", "云端已缺失", "danger");
+      });
+      html += `</div>`;
     }
 
     if (data.orphan_chunks_count && data.orphan_chunks_count > 0) {
-      hasIssue = true;
-      html += `<p style="color: #ef4444; margin-top: 8px;"><strong>发现云端无主残留切片邮件 (${data.orphan_chunks_count} 封):</strong></p><p style="font-size: 12px; color: #64748b;">这些邮件对应的文件已被删除，但切片邮件仍滞留占用邮箱空间，点击下方按钮可一键彻底物理抹除 (EXPUNGE)！</p>`;
+      hasMainIssue = true;
+      html += `<p style="color: #ef4444; margin-top: 8px;"><strong>残留分片邮件 (${data.orphan_chunks_count} 封):</strong></p><p style="font-size: 12px; color: #64748b;">对应文件已删除，点击下方按钮可一并清理。</p>`;
     }
 
-    if (!hasIssue) {
-      html += `<p style="color: #10b981; font-weight: 600; margin-top: 10px;">✔ 数据极其健康！主索引与云端所有邮件 100% 吻合，无需任何修复。</p>`;
+    if (!hasMainIssue) {
+      html += `<p style="color: #10b981; font-weight: 600; margin-top: 10px;">✔ 当前空间索引与云端一致，无需修复。</p>`;
       btnApply.classList.add("hidden");
     } else {
       btnApply.classList.remove("hidden");
     }
 
+    html += `
+      <div id="healthResidualsArea" style="margin-top: 12px; padding-top: 10px; border-top: 1px dashed #e2e8f0; font-size: 12px; color: #64748b;">
+        草稿箱与收件箱系统残留默认不自动扫描（避免被大量普通邮件拖慢），如需清理可点击下方「检查草稿箱/收件箱残留」。
+      </div>
+    `;
+
     resBox.innerHTML = html;
 
+    let hasResidualIssue = false;
+    const syncApplyBtnVisibility = () => {
+      if (hasMainIssue || hasResidualIssue) {
+        btnApply.classList.remove("hidden");
+      } else {
+        btnApply.classList.add("hidden");
+      }
+    };
+
+    if (btnScanResiduals) {
+      btnScanResiduals.classList.remove("hidden");
+      btnScanResiduals.onclick = async () => {
+        const residualsBox = document.getElementById("healthResidualsArea");
+        btnScanResiduals.disabled = true;
+        btnScanResiduals.innerText = "⏳ 检查残留中...";
+        if (residualsBox) {
+          residualsBox.innerHTML = `<span style="color: #64748b;">🔍 正在扫描草稿箱与收件箱中的 QMD 系统残留（收件箱邮件较多时可能需要几秒）...</span>`;
+        }
+        try {
+          const rRes = await fetch("/api/health/check?scope=residuals");
+          if (!rRes.ok) {
+            const errTxt = await rRes.text();
+            throw new Error(errTxt || `HTTP ${rRes.status}`);
+          }
+          const rData = await rRes.json();
+          if (sessionSeq !== healthCheckSessionSeq) return;
+
+          let rHtml = "";
+          hasResidualIssue = false;
+          if (rData.orphan_drafts_count && rData.orphan_drafts_count > 0) {
+            hasResidualIssue = true;
+            rHtml += `<p style="color: #f59e0b; margin-top: 4px;"><strong>草稿箱残留系统草稿 (${rData.orphan_drafts_count} 封):</strong></p><p style="font-size: 12px; color: #64748b;">由双通道上传或云端分享预建草稿遗留，点击「一键修复」可安全清理（绝不影响你的普通邮件草稿）。</p>`;
+          }
+          if (rData.orphan_inbox_count && rData.orphan_inbox_count > 0) {
+            hasResidualIssue = true;
+            rHtml += `<p style="color: #f59e0b; margin-top: 4px;"><strong>收件箱残留系统分片 (${rData.orphan_inbox_count} 封):</strong></p><p style="font-size: 12px; color: #64748b;">由 HTTP 上传归档超时补传或中断遗留，点击「一键修复」可安全清理（绝不影响你的普通收件箱邮件）。</p>`;
+          }
+          if (!hasResidualIssue) {
+            rHtml = `<p style="color: #10b981; font-weight: 600; margin: 0;">✔ 草稿箱与收件箱未发现 QMD 系统残留。</p>`;
+          }
+          if (residualsBox) {
+            residualsBox.innerHTML = rHtml;
+          }
+          syncApplyBtnVisibility();
+        } catch (err) {
+          if (sessionSeq !== healthCheckSessionSeq) return;
+          if (residualsBox) {
+            residualsBox.innerHTML = `<p style="color: #ef4444; margin: 0;">检查外部残留失败: ${escapeHtml(err && err.message ? err.message : String(err))}</p>`;
+          }
+        } finally {
+          if (sessionSeq === healthCheckSessionSeq) {
+            btnScanResiduals.disabled = false;
+            btnScanResiduals.innerText = "🔄 重新检查残留";
+          }
+        }
+      };
+    }
+
     btnApply.disabled = false;
-    btnApply.innerText = "🛠️ 立即执行云端修复与重构";
+    btnApply.innerText = "🛠️ 一键修复";
 
     btnApply.onclick = async () => {
       btnApply.disabled = true;
-      btnApply.innerText = "⏳ 正在重构修复并同步云端...";
-      showToast("开始执行云端数据重构与修复...");
+      btnApply.innerText = "⏳ 修复中...";
+      if (btnScanResiduals) btnScanResiduals.disabled = true;
+      showToast("正在执行修复...");
       try {
         const res = await fetch("/api/health/repair", { method: "POST", body: new URLSearchParams({ action: "repair_all" }) });
         const data = await res.json();
         if (data.status === "ok") {
           const purged = data.orphan_chunks_purged || 0;
-          showToast(`✔ 云端数据重构成功！补录 ${data.repaired_count || 0} 文件，清理 ${data.ghost_count || 0} 死条目，彻底抹除 ${purged} 封残留邮件！`);
+          const purgedDrafts = data.orphan_drafts_purged || 0;
+          const purgedInbox = data.orphan_inbox_purged || 0;
+          const draftText = purgedDrafts > 0 ? `，清理残留草稿 ${purgedDrafts} 封` : "";
+          const inboxText = purgedInbox > 0 ? `，清理收件箱残留 ${purgedInbox} 封` : "";
+          showToast(`✔ 修复完成：补录 ${data.repaired_count || 0} 项，清理失效 ${data.ghost_count || 0} 项，删除残留 ${purged} 封${draftText}${inboxText}`);
           modal.classList.add("hidden");
           await loadFiles(currentPath);
           await loadStatus();
         } else {
-          showToast("❌ 重构失败: " + (data.message || ""), true);
+          showToast("❌ 修复失败: " + (data.message || ""), true);
         }
       } catch (e) {
         showToast("❌ 请求异常: " + e.message, true);
       } finally {
         btnApply.disabled = false;
-        btnApply.innerText = "🛠️ 立即执行云端修复与重构";
+        btnApply.innerText = "🛠️ 一键修复";
+        if (btnScanResiduals) btnScanResiduals.disabled = false;
       }
     };
   } catch (err) {
-    resBox.innerHTML = `<p style="color: red;">对账扫描失败: ${err.message}</p>`;
+    if (sessionSeq !== healthCheckSessionSeq) return;
+    resBox.innerHTML = `<p style="color: red;">对账扫描失败: ${escapeHtml(err && err.message ? err.message : String(err))}</p>`;
   }
 
   document.getElementById("btnCloseHealth").onclick = () => modal.classList.add("hidden");
 }
 
 function formatBytes(bytes) {
-  if (bytes === 0) return '0 B';
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1) return bytes.toFixed(1) + ' B';
   const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const i = Math.min(sizes.length - 1, Math.max(0, Math.floor(Math.log(bytes) / Math.log(k))));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 

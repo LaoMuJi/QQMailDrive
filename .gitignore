@@ -1,0 +1,24 @@
+# Executables
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# User Credentials & Private Configuration
+config.json
+*.har
+
+# Cache & Temporary files
+cache/
+temp/
+thumbs.db
+*.db
+*.log
+*.zip
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
